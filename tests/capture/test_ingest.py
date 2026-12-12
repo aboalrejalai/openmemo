@@ -36,6 +36,41 @@ class IngestTest(unittest.TestCase):
         rows = self.rows("ing-1")
         self.assertEqual([json.loads(r["payload"])["tool_name"] for r in rows], ["Bash"])
 
+    def test_bookkeeping_tools_are_skipped_by_default(self):
+        self.event("ing-5", "mcp__ccd_turn__update_plan", {"items": []})
+        self.event("ing-5", "mcp__ccd_turn__wrap_up", {"recap": "done"})
+        self.assertEqual(self.rows("ing-5"), [])
+
+    def test_file_result_copies_stay_out_of_the_observer_copy(self):
+        old_file = "line\n" * 500
+        self.event("ing-6", "Edit", {"file_path": "a.md", "old_string": "before", "new_string": "after"},
+                   {"filePath": "a.md", "oldString": "before", "newString": "after", "originalFile": old_file,
+                    "structuredPatch": [{"lines": ["-before", "+after"]}]})
+        self.event("ing-6", "Write", {"file_path": "b.md", "content": "whole new file"},
+                   {"type": "create", "filePath": "b.md", "content": "whole new file", "originalFile": None})
+        edit, write = [json.loads(r["payload"]) for r in self.rows("ing-6")]
+        self.assertNotIn("originalFile", edit["tool_response"])
+        self.assertNotIn("oldString", edit["tool_response"])       # the input already has it
+        self.assertIn("-before", edit["tool_response"])            # the patch stays
+        self.assertIn("before", edit["tool_input"])
+        self.assertIn("after", edit["tool_input"])
+        self.assertIn("whole new file", write["tool_input"])       # written content, once
+        self.assertNotIn("whole new file", write["tool_response"])
+        backup = self.conn.execute("SELECT tool_response FROM tool_uses WHERE content_session_id = 'ing-6' "
+                                   "AND tool_name = 'Edit'").fetchone()[0]
+        self.assertIn("originalFile", backup)                      # the backup keeps the host's result
+
+    def test_image_bytes_never_reach_the_queue(self):
+        png = "iVBORw0KGgo" + "A" * 4000
+        self.event("ing-7", "Read", {"file_path": "shot.png"},
+                   {"type": "image", "file": {"base64": png, "type": "image/png", "originalSize": 130473}})
+        self.event("ing-7", "mcp__browser__screenshot", {},
+                   {"content": [{"type": "image", "data": png, "mimeType": "image/png"}]})
+        for row in self.rows("ing-7"):
+            self.assertNotIn(png[:40], row["payload"])
+            self.assertIn("[image removed]", row["payload"])
+        self.assertIn("shot.png", self.rows("ing-7")[0]["payload"])   # what was opened is still known
+
     def test_private_prompt_suppresses_its_events(self):
         state.upsert_session(self.conn, "ing-2", project="demo-repo")
         n = state.next_prompt_number(self.conn, "ing-2")

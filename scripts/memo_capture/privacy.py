@@ -205,17 +205,58 @@ def clean_prompt(prompt: Optional[str]) -> Tuple[str, bool]:
 _DATA_URI = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}")
 
 
+IMAGE_NOTE = "[image removed]"
+_MIN_BASE64 = 64
+
+
+def _is_image_block(value: Dict[str, Any]) -> bool:
+    """An image as a host writes it in a tool result. Three shapes:
+    API       {"type": "image", "source": {"type": "base64", "data": ...}}
+    Read tool {"type": "image", "file": {"base64": ..., "type": "image/png"}}
+    MCP       {"type": "image", "data": ..., "mimeType": "image/png"}
+    """
+    if value.get("type") != "image":
+        return False
+    source, file, data = value.get("source"), value.get("file"), value.get("data")
+    return ((isinstance(source, dict) and source.get("type") == "base64")
+            or (isinstance(file, dict) and isinstance(file.get("base64"), str))
+            or (isinstance(data, str) and len(data) >= _MIN_BASE64))
+
+
 def _strip_images(value: Any) -> Any:
+    """Image bytes are unreadable as text and cost tokens: keep only a note that an image was there."""
     if isinstance(value, dict):
-        source = value.get("source")
-        if value.get("type") == "image" and isinstance(source, dict) and source.get("type") == "base64":
-            return {"type": "image", "note": "[image removed]"}
-        return {k: _strip_images(v) for k, v in value.items()}
+        if _is_image_block(value):
+            return {"type": "image", "note": IMAGE_NOTE}
+        return {k: IMAGE_NOTE if k == "base64" and isinstance(v, str) and len(v) >= _MIN_BASE64
+                else _strip_images(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_strip_images(v) for v in value]
     if isinstance(value, str):
-        return _DATA_URI.sub("[image removed]", value)
+        return _DATA_URI.sub(IMAGE_NOTE, value)
     return value
+
+
+# What a file tool's result repeats from its own input, per host spelling of the tool.
+_FILE_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
+_ECHOED = (("content", "content"), ("oldString", "old_string"), ("newString", "new_string"))
+
+
+def slim_file_result(tool: str, tool_input: Any, tool_response: Any) -> Any:
+    """Drop the copies a file tool's result carries, never the change itself.
+
+    An Edit or Write result holds `originalFile` (the whole file before the
+    change) and repeats the text the input already has. The observer keeps the
+    input (old and new text, or the written content) and `structuredPatch`.
+    """
+    if tool not in _FILE_TOOLS or not isinstance(tool_response, dict):
+        return tool_response
+    out = {k: v for k, v in tool_response.items() if k != "originalFile"}
+    if isinstance(tool_input, dict):
+        for result_key, input_key in _ECHOED:
+            if result_key in out and out[result_key] == tool_input.get(input_key):
+                del out[result_key]
+    return out
 
 
 def truncate(text: str, limit: int = FIELD_LIMIT) -> str:

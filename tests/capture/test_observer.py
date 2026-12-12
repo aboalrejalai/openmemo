@@ -65,15 +65,39 @@ class ObserverUnitTest(unittest.TestCase):
         self.assertEqual(summary["request"], "Fake request")
         self.assertEqual(json.loads(summary["files_read"]), ["src/a.py"])
         calls = self.calls()
-        self.assertEqual(len(calls), 2)                           # one batch call + one summary call
+        self.assertEqual(len(calls), 1)                           # events and summary in one call
         self.assertTrue(all(c["observer"] == "1" for c in calls))  # recursion guard set
         self.assertTrue(all("--resume" not in c["argv"] for c in calls))
         sent = self.sent()
-        self.assertEqual(len(sent), 2)                            # no priming message
+        self.assertEqual(len(sent), 1)                            # no priming message
         self.assertIn("add a feature", sent[0])                   # the request rides with the batch
-        self.assertIn("Ran Bash #1.1", sent[1])                   # the summary sees this request's work
+        self.assertEqual(sent[0].count("<what_happened>"), 2)
+        self.assertIn("Done.", sent[0])                           # and so does the agent's final reply
         left = self.conn.execute("SELECT COUNT(*) FROM pending_messages WHERE content_session_id = 'obs-1'")
         self.assertEqual(left.fetchone()[0], 0)
+
+    def test_summary_is_asked_alone_when_the_joint_reply_lacks_it(self):
+        with mock.patch.dict(os.environ, {"FAKE_NO_CLOSING_SUMMARY": "1"}):
+            self.seed("obs-7")
+            self.assertEqual(processor.process_session("obs-7", self.conn), 3)
+        self.assertEqual(len(self.calls()), 2)                    # the joint call, then the summary alone
+        self.assertIn("Ran Bash #1.1", self.sent()[1])            # which sees this request's work
+        rows = self.conn.execute("SELECT COUNT(*) FROM observations WHERE content_session_id = 'obs-7'")
+        self.assertEqual(rows.fetchone()[0], 2)                   # recorded once
+        summary = self.conn.execute("SELECT request FROM session_summaries WHERE content_session_id = 'obs-7'")
+        self.assertEqual(summary.fetchone()[0], "Fake request")
+
+    def test_summary_queued_after_its_events_were_sent_is_its_own_call(self):
+        self.seed("obs-8")
+        self.conn.execute("DELETE FROM pending_messages WHERE content_session_id = 'obs-8' "
+                          "AND message_type = 'summarize'")
+        processor.process_session("obs-8", self.conn)
+        state.enqueue(self.conn, "obs-8", "summarize", {"last_assistant_message": "Done."}, 1)
+        processor.process_session("obs-8", self.conn)
+        sent = self.sent()
+        self.assertEqual(len(sent), 2)
+        self.assertNotIn("<what_happened>", sent[1])              # no event is sent twice
+        self.assertIn("Ran Bash #1.1", sent[1])
 
     def test_later_calls_carry_only_new_events_and_prior_context(self):
         self.seed("obs-2")

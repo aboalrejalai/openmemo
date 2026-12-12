@@ -4,8 +4,9 @@ A `prompt` event registers the next request number; every later event of the
 session belongs to it, because the spool is drained oldest first.
 
 Filters (in claude-mem's order): skipped tools, skipped Bash patterns, the
-prompt's privacy flag, then tag stripping and redaction of the tool input and
-response. A raw backup of each kept tool use goes to tool_uses.
+prompt's privacy flag, then tag stripping, image removal and redaction of the
+tool input and response. A backup of each kept tool use goes to tool_uses; the
+observer's copy also drops what a file tool's result repeats.
 """
 
 from __future__ import annotations
@@ -53,6 +54,11 @@ def enqueue_event(conn, kind: str, payload: Dict[str, Any]) -> None:
         conn.execute("""INSERT INTO tool_uses (content_session_id, tool_use_id, tool_name, tool_input,
                         tool_response, created_at) VALUES (?, ?, ?, ?, ?, ?)""",
                      (sid, payload.get("tool_use_id"), tool, tool_input, tool_response, state.now_ms()))
+        # The backup above keeps the result as the host sent it. The observer gets it
+        # without the copies a file tool repeats (the whole old file, the input's own text).
+        slim = privacy.slim_file_result(tool, payload.get("tool_input"), payload.get("tool_response"))
+        if slim is not payload.get("tool_response"):
+            tool_response = privacy.clean_json(slim)
         message = {"tool_name": tool, "tool_input": tool_input, "tool_response": tool_response,
                    "cwd": payload.get("cwd"), "observed_at_ms": payload.get("observed_at_ms"),
                    "agent_id": payload.get("agent_id"), "agent_type": payload.get("agent_type")}

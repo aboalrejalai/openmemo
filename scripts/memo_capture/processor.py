@@ -8,6 +8,8 @@ summary and the titles already recorded) and the new events:
 
   observation batch → <observation>… or <skip_summary/>
   summarize         → <summary>…  (skipped when the request left nothing)
+  batch + summarize → both in one reply, when a request's last events and its
+                      summary are queued together (since 0.1.2)
   session_end       → wrap-up into the vault
 
 The worker sends a session's events once it has been quiet for
@@ -82,6 +84,19 @@ def _batches(rows) -> List[list]:
             last.append(row)
         else:
             out.append([row])
+    return _with_summaries(out)
+
+
+def _with_summaries(groups: List[list]) -> List[list]:
+    """A request's summary rides with its last batch of events: one call, not two."""
+    out: List[list] = []
+    for group in groups:
+        last = out[-1] if out else None
+        if (last and group[0]["message_type"] == "summarize" and last[-1]["message_type"] == "observation"
+                and last[0]["prompt_number"] == group[0]["prompt_number"]):
+            last.append(group[0])
+        else:
+            out.append(group)
     return out
 
 
@@ -138,10 +153,16 @@ def _run_group(conn, session, kind: str, number: int, group, vault) -> None:
     language = settings.get("observer_language")
     request = _prompt_text(conn, sid, number)
     if kind == "observation":
-        payloads = [json.loads(r["payload"]) for r in group]
+        events = [r for r in group if r["message_type"] == "observation"]
+        closing = next((r for r in group if r["message_type"] == "summarize"), None)
+        payloads = [json.loads(r["payload"]) for r in events]
+        last = (json.loads(closing["payload"]).get("last_assistant_message") or "") if closing else None
         message = prompts.batch_prompt(project, request, number, payloads,
                                        prior_summary=_prior_summary(conn, sid),
-                                       recorded_titles=_recorded_titles(conn, sid), language=language)
+                                       recorded_titles=_recorded_titles(conn, sid), language=language,
+                                       closing_reply=last,
+                                       request_observations=_recorded_titles(conn, sid, number, limit=40)
+                                       if closing else None)
         answer = _ask(sid, message)
         reply = parser.parse(answer.text, prompts.valid_types(), prompts.valid_concepts())
         first = payloads[0]
@@ -150,6 +171,20 @@ def _run_group(conn, session, kind: str, number: int, group, vault) -> None:
                                       agent_type=first.get("agent_type"))
         if ids and vault:
             vault.observations_saved(conn, session, ids)
+        if closing and reply.summary:
+            # The call's tokens are already on its observations; count them once.
+            summary_id = store.save_summary(conn, session, number, reply.summary,
+                                            tokens=0 if ids else answer.tokens, model=answer.model)
+            if vault:
+                vault.summary_saved(conn, session, summary_id)
+        elif closing:
+            # No summary came back with the observations: ask for it alone, as before 0.1.2.
+            # The events are done either way, so a failure here retries only the summary.
+            state.finish(conn, [r["id"] for r in events])
+            state.update_session(conn, sid, observer_session_id=answer.session_id,
+                                 observed_model=answer.model or session["observed_model"])
+            _run_group(conn, state.get_session(conn, sid), "summarize", number, [closing], vault)
+            return
     elif kind == "summarize":
         payload = json.loads(group[0]["payload"])
         last = payload.get("last_assistant_message") or ""

@@ -54,7 +54,9 @@ DEFAULTS: Dict[str, Any] = {
     "observer_cli": "",                    # empty: find `agy` when provider=agy
     "agy_cli": "",                         # alias of observer_cli
     # Capture filters.
-    "skip_tools": "ListMcpResourcesTool,SlashCommand,Skill,TodoWrite,AskUserQuestion",
+    # Host bookkeeping, not work: listings, the task list and the turn recap.
+    "skip_tools": "ListMcpResourcesTool,SlashCommand,Skill,TodoWrite,AskUserQuestion,"
+                  "mcp__ccd_turn__update_plan,mcp__ccd_turn__wrap_up",
     "skip_bash_patterns": "",
     "skip_subagent_observations": False,
     "skip_agent_types": "",

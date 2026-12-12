@@ -1,8 +1,10 @@
 """Prompts sent to the observer, built from plugin/modes/<mode>.json.
 
 Every observer call is a fresh, self-contained conversation (since 0.1.1):
-  batch_prompt    rules + request + short prior context + the new events only
+  batch_prompt    rules + request + short prior context + the new events only;
+                  with the agent's final reply it also asks for the request's summary
   summary_request rules + request + prior summary + this request's observations + reply
+                  (a request whose last events were already sent, or that had none)
 A long session therefore costs the same per call at event 500 as at event 5.
 """
 
@@ -130,10 +132,40 @@ def _prior_block(prior_summary: str, recorded_titles: List[str]) -> str:
     return "\n\n".join(parts)
 
 
+CLOSING_HEADER = "--- REQUEST FINISHED: OBSERVATIONS, THEN SUMMARY ---"
+CLOSING_INSTRUCTION = (
+    "The events above are the last of this request, so this reply has two parts, in this order:\n"
+    "1. The <observation> blocks for the events above, by the rules already given. Write none when "
+    "they are noise; do not use the skip tag in this reply.\n"
+    "2. One <summary> block for the whole request: what was asked, examined, learned and completed, "
+    "and what comes next. The session may continue after this, so next_steps is where the work is "
+    "heading now, not a wish list. Always write the summary, even a short one.")
+CLOSING_FOOTER = ("Write the <observation> blocks, then the <summary> block, and nothing else. "
+                  "Anything else is discarded.")
+
+
+def _closing_block(p: Dict[str, str], last_assistant_message: str, request_observations: List[str]) -> str:
+    """The summary half of a call that also carries the request's last events."""
+    parts = [CLOSING_HEADER, CLOSING_INSTRUCTION]
+    if request_observations:
+        lines = "\n".join(f"- {o}" for o in request_observations)
+        parts.append("<observations_for_this_request>\nRecorded earlier for this request; the summary "
+                     f"covers them too:\n{lines}\n</observations_for_this_request>")
+    parts += [f"{p['summary_reply_label']}\n{last_assistant_message or '(no text reply)'}",
+              p["summary_format"], _summary_skeleton(p), CLOSING_FOOTER]
+    return "\n\n".join(parts)
+
+
 def batch_prompt(project: str, user_prompt: str, prompt_number: int, events: List[Dict[str, Any]], *,
                  prior_summary: str = "", recorded_titles: Optional[List[str]] = None, mode: str = "code",
-                 language: str = "en", requested_at: Optional[str] = None) -> str:
-    """One self-contained call: the rules, the request, a short prior context and the new events."""
+                 language: str = "en", requested_at: Optional[str] = None,
+                 closing_reply: Optional[str] = None,
+                 request_observations: Optional[List[str]] = None) -> str:
+    """One self-contained call: the rules, the request, a short prior context and the new events.
+
+    With `closing_reply` (the agent's final reply) the request is over, and the
+    same call also asks for its summary: one call instead of two.
+    """
     p = load_mode(mode)["prompts"]
     body = "\n\n".join(observation_prompt(e.get("tool_name") or "", e.get("tool_input") or "",
                                            e.get("tool_response") or "", e.get("cwd") or "",
@@ -143,7 +175,9 @@ def batch_prompt(project: str, user_prompt: str, prompt_number: int, events: Lis
     prior = _prior_block(prior_summary, recorded_titles or [])
     if prior:
         parts.append(prior)
-    parts += [p["start_header"], body, REPLY_HINT]
+    parts += [p["start_header"], body]
+    parts.append(REPLY_HINT if closing_reply is None
+                 else _closing_block(p, closing_reply, request_observations or []))
     return "\n\n".join(parts)
 
 

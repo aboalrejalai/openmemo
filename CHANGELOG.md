@@ -6,6 +6,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-12
+
+### Fixed
+- Screenshots and other images an agent opened were sent to the observer as base64 text, up to 16,000 unreadable characters each. The image filter only knew the API shape; it now also handles the Read tool and MCP shapes, and leaves a short note that an image was there.
+
+### Changed
+- The observer's copy of an Edit or Write result no longer carries the whole file from before the change, or the text the tool input already has. The old and new text and the patch are kept in full, and the `tool_uses` backup is unchanged.
+- A request's summary is asked for in the same call as its last batch of events: one observer call instead of two. If that reply has no summary, it is asked for alone, as before.
+- The host's task-list and turn-recap tools (`mcp__ccd_turn__update_plan`, `mcp__ccd_turn__wrap_up`) are skipped by default. A `skip_tools` value already set in `.memo/settings.json` overrides the default, so add them there to get the same effect.
+
 ## [0.1.1] - 2026-11-23
 
 ### Fixed

@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS observations (
     facts TEXT NOT NULL DEFAULT '[]',
     narrative TEXT,
     concepts TEXT NOT NULL DEFAULT '[]',
+    search_keys TEXT NOT NULL DEFAULT '[]',   -- words the observer expects a later search to use
     files_read TEXT NOT NULL DEFAULT '[]',
     files_modified TEXT NOT NULL DEFAULT '[]',
     content_hash TEXT NOT NULL,
@@ -146,6 +147,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5(
     request, investigated, learned, completed, next_steps, notes,
     content='session_summaries', content_rowid='id'
 );
+-- rowid = observations.id; `norm` holds the folded Arabic forms of the keys.
+CREATE VIRTUAL TABLE IF NOT EXISTS observation_keys USING fts5(keys, norm);
 """
 
 _TRIGRAM = """
@@ -272,6 +275,9 @@ def connect() -> Connection:
                 conn.execute("ALTER TABLE sessions ADD COLUMN transcript_path TEXT")
             if "machine" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN machine TEXT")
+            obs_cols = {r[1] for r in conn.execute("PRAGMA table_info(observations)")}
+            if "search_keys" not in obs_cols:
+                conn.execute("ALTER TABLE observations ADD COLUMN search_keys TEXT NOT NULL DEFAULT '[]'")
             conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
     conn.execute("PRAGMA foreign_keys=ON")
@@ -286,9 +292,13 @@ def _schema_ready(conn: sqlite3.Connection) -> bool:
     try:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+        obs_cols = {r[1] for r in conn.execute("PRAGMA table_info(observations)")}
+        keys_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'observation_keys'").fetchone()
     except sqlite3.Error:
         return False
-    return row is not None and "transcript_path" in cols and "machine" in cols
+    return (row is not None and "transcript_path" in cols and "machine" in cols
+            and "search_keys" in obs_cols and keys_table is not None)
 
 
 @contextlib.contextmanager

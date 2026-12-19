@@ -89,6 +89,10 @@ DEFAULTS: Dict[str, Any] = {
     "semantic_inject": False,
     "semantic_inject_limit": 5,
     "folder_claudemd_enabled": False,
+    # Search by meaning (scripts/memo_embed.py): a small local model run on demand.
+    "embed_enabled": False,
+    "embed_model": "",                      # empty: ~/.cache/memo/models/granite-embedding-107m-multilingual-Q8_0.gguf
+    "embed_idle_sec": 60,                   # the model server stops after this long unused
     # Worker.
     "worker_host": "127.0.0.1",
     "worker_port": 0,                       # 0: 37800 + uid % 100

@@ -72,7 +72,22 @@ def session_rel_path(session, topic: Optional[str] = None) -> str:
     key = projects.folder_key(session["project"])
     day = _day(int(session["started_at"]))
     slug = topic_slug(topic) if topic else file_stem(session["content_session_id"])
-    return f"sessions/{key}/{day}/{slug}.md"
+    return f"sessions/{key}/{day}/{slug}{_machine_suffix()}.md"
+
+
+def _machine_suffix() -> str:
+    """Empty on the machine that owns unstamped ids (the Mac); "-<name>" elsewhere.
+
+    Two machines can name a session the same on the same day (the daily
+    memo_save_memory note is the usual case). Each wrote its own file at the
+    same path, git saw an add/add conflict and sync stuck until a human
+    resolved it. A machine suffix keeps their files apart.
+    """
+    if settings.get("owns_unstamped"):
+        return ""
+    # An unnamed machine is a single-machine install: nothing to collide with.
+    name = re.sub(r"[^a-z0-9-]", "-", str(settings.get("machine_name") or "").lower()).strip("-")[:32]
+    return f"-{name}" if name else ""
 
 
 
@@ -141,7 +156,8 @@ def _yaml(value: str) -> str:
 def obs_row_data(row) -> Dict:
     return {"id": row["id"], "prompt": row["prompt_number"], "type": row["type"], "title": row["title"],
             "subtitle": row["subtitle"], "facts": state.loads(row["facts"]), "narrative": row["narrative"],
-            "concepts": state.loads(row["concepts"]), "files_read": state.loads(row["files_read"]),
+            "concepts": state.loads(row["concepts"]), "keys": state.loads(row["search_keys"]),
+            "files_read": state.loads(row["files_read"]),
             "files_modified": state.loads(row["files_modified"]), "hash": row["content_hash"],
             "count": row["occurrence_count"], "tokens": row["discovery_tokens"],
             "model": row["generated_by_model"], "agent_id": row["agent_id"], "agent_type": row["agent_type"],

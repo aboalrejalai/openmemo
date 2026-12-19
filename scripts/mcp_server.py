@@ -35,7 +35,7 @@ SERVER_INSTRUCTIONS = (
     "what happened around one item, 3) memo_get_observations([ids]) for full details. "
     "Fetch details only for what the task needs."
 )
-SERVER_VERSION = "0.1.1"
+SERVER_VERSION = "0.2.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 LATEST_PROTOCOL = SUPPORTED_PROTOCOLS[0]
 
@@ -59,11 +59,15 @@ def h_search(args: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
 
     scope = (args.get("scope") or "all").strip()
     project = (args.get("project") or "").strip() or None
+    extra = args.get("queries") or []
+    if isinstance(extra, str):
+        extra = [extra]
+    extra = [str(q).strip() for q in extra if str(q).strip()][:4]
 
     strategy, results = (None, [])
     if scope in ("all", "vault"):
         strategy, results = core.search(
-            query, limit, type=note_type, status=status, tag=tag,
+            query, limit, type=note_type, status=status, tag=tag, queries=extra,
         )
     sessions: List[Dict[str, Any]] = []
     if scope in ("all", "sessions"):
@@ -71,7 +75,7 @@ def h_search(args: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
                                          obs_type=(args.get("obs_type") or "").strip() or None,
                                          concept=(args.get("concept") or "").strip() or None,
                                          since=args.get("since"), until=args.get("until"),
-                                         limit=max(limit, 10))
+                                         limit=max(limit, 10), queries=extra)
     # Unified Reciprocal Rank Fusion (RRF) combining Vault Dossiers + Session Memory
     ranked_fusion: List[Dict[str, Any]] = []
     for idx, r in enumerate(results, 1):
@@ -82,6 +86,8 @@ def h_search(args: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
             "path": r["path"],
             "wikilink": r["wikilink"],
             "snippet": r["snippet"],
+            "section": r.get("section", ""),
+            "line": r.get("line", 1),
             "rrf_score": round(1.0 / (60 + idx), 6),
         })
     for idx, s in enumerate(sessions, 1):
@@ -123,7 +129,8 @@ def h_search(args: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
         lines += [f"Found {len(results)} vault note(s) for '{query}' "
                   f"(match strategy: {strategy}):", ""]
         for i, r in enumerate(results, 1):
-            lines.append(f"{i}. [{r['title']}] ({r['path']})")
+            where = f" § {r['section']}" if r.get("section") else ""
+            lines.append(f"{i}. [{r['title']}] ({r['path']}{where}, line {r.get('line', 1)})")
             lines.append(f"   Snippet: {r['snippet']}")
             lines.append(f"   Wikilink: [[{r['wikilink']}]]")
             lines.append("")
@@ -552,6 +559,9 @@ _RESULT_ITEM = {
         "title": {"type": "string"},
         "snippet": {"type": "string"},
         "wikilink": {"type": "string"},
+        "section": {"type": "string"},
+        "line": {"type": "integer"},
+        "strategy": {"type": "string"},
     },
 }
 
@@ -581,10 +591,13 @@ TOOLS: List[Dict[str, Any]] = [
             "Full-text search across the Memo memory vault (projects, clients, stack, "
             "hackathons, timeline) and the recorded session memory of every agent session "
             "(observations and per-request summaries). Step 1 of 3: it returns a compact index; "
-            "use memo_session_timeline and memo_get_observations for details. Multi-word queries are matched by a "
-            "fallback ladder: exact phrase, then all-terms, then any-term, then prefix, "
-            "then substring (Arabic-friendly). Wrap the query in double quotes to force "
-            "an exact-phrase search. Optional type/status/tag filters constrain results "
+            "use memo_session_timeline and memo_get_observations for details. Every match strategy runs "
+            "(exact phrase, all-terms, any-term, prefix, Arabic-friendly substring, graph names, "
+            "and meaning when the embedder is on) and the rankings are fused; each vault result "
+            "names the section and line that matched. Notes are written in English: when the "
+            "question is in Arabic or uses other words than the notes would, pass 2-4 rephrasings "
+            "in `queries` (English and Arabic, synonyms, the likely note wording). Wrap the query "
+            "in double quotes to force an exact-phrase search. Optional type/status/tag filters constrain results "
             "via frontmatter. Returns excerpts with Obsidian wikilinks. For inventories "
             "without a keyword, use memo_query_props instead."
         ),
@@ -592,6 +605,12 @@ TOOLS: List[Dict[str, Any]] = [
             "query": {"type": "string", "description":
                       "Keyword, name, or question (e.g. 'Acme Corp budget', 'Salla "
                       "Supabase', 'شركة تجريبية'). Quote it to force a phrase match."},
+            "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 4,
+                        "description":
+                        "Optional other phrasings of the same question, each searched and fused "
+                        "with `query`: an English version of an Arabic question, synonyms, the "
+                        "words the note itself would use (e.g. query 'اشتراك كلود متى يتجدد', "
+                        "queries ['claude subscription renewal date', 'anthropic plan billing'])."},
             "limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": 50,
                       "description": "Maximum snippets to return (default 5)."},
             "type": {"type": "string",
@@ -1284,6 +1303,11 @@ def handle_payload(payload: Any) -> Optional[Any]:
 
 
 def main() -> None:
+    # A server answers many searches: re-walk the vault's files at most every
+    # 2 s instead of on each one (8-14 ms). Writes through this process are
+    # seen at once; edits from outside (Obsidian, the capture worker, a git
+    # pull) within 2 s. MEMO_SYNC_TTL=0 restores a check on every call.
+    os.environ.setdefault("MEMO_SYNC_TTL", "2")
     try:
         core.check_fts5()
     except MemoError as exc:

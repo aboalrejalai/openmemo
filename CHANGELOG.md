@@ -6,6 +6,30 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+Search was rebuilt. On a private 40-question set over a vault of about 830 notes, the right note came first 40% of the time before and 77.5% after (keyword search only), and a `memo_search` call takes about a third of the time.
+
+### Added
+- **Section index.** The vault index holds one row per section (`#`, `##`, `###`) instead of one per note, so a result carries the `section` heading and `line` that matched. The index file is now `.cache/memory.v2.db`; older index files are removed when it is first built.
+- **Fused ranking.** Every strategy runs (phrase, all terms, any term, prefix, trigram substring, graph names, the graph entity's own note) and the rankings are combined by reciprocal rank, then nudged toward curated and recently dated notes. Before, the first strategy that found anything decided the result.
+- **Arabic spelling folded** at index and query time: أ/إ/آ → ا, ة → ه, ى → ي, ؤ → و, ئ → ي, no diacritics, and the article (`ال`, `وال`, `بال`, `لل`…) is optional.
+- **`queries` on `memo_search`**: up to 4 other phrasings of the same question, searched and fused with `query`. Useful for an Arabic question over English notes.
+- **Search keys.** The observer writes 5–8 short search phrases per observation, about half in Arabic, and session search ranks on them.
+- **Optional on-device semantic search** (`scripts/memo_embed.py`, off by default). With `embed_enabled` in `.memo/settings.json`, a local `llama-server` and a GGUF embedding model, notes and observations are embedded on the machine and searched by meaning. The model server starts on demand and stops after `embed_idle_sec` (60) of no use. Nothing leaves the machine; without the binary or the model, search stays keyword-only.
+- `scripts/search_eval.py` measures hit@1, hit@5, MRR and latency on your own question set in `docs/search-eval.json`.
+
+### Changed
+- Stop words in English and Arabic are dropped from the query, and graph entities are matched by whole words weighted by rarity.
+- The MCP server checks the vault for changed files at most once every 2 seconds (`MEMO_SYNC_TTL`), so an edit made outside the server shows up within 2 seconds.
+- `sessions/**/pasted_content-*.md` (raw pasted text) is no longer indexed.
+
+### Fixed
+- Session search treated any fragment of a word as a graph entity name (`out` matched every entity whose name contains it), which flooded results with unrelated names.
+- A quoted query returned graph-entity notes that do not contain the phrase. It now returns phrase matches only.
+- Two machines could write the same session file on the same day (the daily `memo_save_memory` note), which left git sync stuck on an add/add conflict. A named machine that does not own unstamped ids now adds `-<name>` to the filename.
+- The remote container's PID 1 never reaped background git processes; after about a week the leftover processes hit the container's process limit and every git call failed. `deploy/memo-mcp/compose.yml` now sets `init: true`.
+
 ## [0.1.2] - 2026-12-12
 
 ### Fixed

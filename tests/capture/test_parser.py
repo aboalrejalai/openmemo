@@ -36,6 +36,17 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(b.type, "change")                     # unknown type falls back
         self.assertEqual(b.narrative, "Plugin MCP would rename tools.")  # unclosed tag tolerated
 
+    def test_search_keys(self):
+        text = ("<observation><type>change</type><title>Renewed the plan</title>"
+                "<keys><key>claude subscription</key><key>اشتراك كلود</key>"
+                "<key>Claude Subscription</key><key>[search phrase, English or Arabic]</key></keys>"
+                "</observation>"
+                "<observation><type>change</type><title>Moved the domain</title>"
+                "<keys>domain transfer, نقل الدومين</keys></observation>")
+        a, b = parser.parse(text, TYPES, CONCEPTS).observations
+        self.assertEqual(a.keys, ["claude subscription", "اشتراك كلود"])   # deduped, placeholder dropped
+        self.assertEqual(b.keys, ["domain transfer", "نقل الدومين"])       # flat list accepted
+
     def test_summary(self):
         r = parser.parse("<summary><request>Rename OldName</request><investigated>scripts/</investigated>"
                          "<learned>x</learned><completed>Phase 1</completed><next_steps>Phase 2</next_steps>"

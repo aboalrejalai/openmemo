@@ -48,7 +48,7 @@ class Client:
     """Minimal stdio JSON-RPC client that spawns the server as a subprocess."""
 
     def __init__(self, vault: Path):
-        env = dict(os.environ, MEMO_VAULT=str(vault), MEMO_LOG_LEVEL="ERROR",
+        env = dict(os.environ, MEMO_VAULT=str(vault), MEMO_LOG_LEVEL="ERROR", MEMO_EMBED_ENABLED="0", MEMO_SYNC_TTL="0",
                    MEMO_HOME=str(vault.parent / "memo-home"),
                    MEMO_SYNC_INTERVAL_MINUTES="0")
         self.proc = subprocess.Popen(
@@ -194,7 +194,7 @@ def subjects_since(vault: Path, rev: str) -> list[str]:
 
 
 def cli_env(vault: Path, log_level: str = "ERROR") -> dict:
-    return dict(os.environ, MEMO_VAULT=str(vault), MEMO_LOG_LEVEL=log_level,
+    return dict(os.environ, MEMO_VAULT=str(vault), MEMO_LOG_LEVEL=log_level, MEMO_EMBED_ENABLED="0", MEMO_SYNC_TTL="0",
                 MEMO_SYNC_INTERVAL_MINUTES="0")
 
 
@@ -287,6 +287,10 @@ def run() -> int:
         check("explicit phrase search is honoured",
               c.call("memo_search", {"query": '"Demo Hackathon"'})
               ["result"]["structuredContent"]["strategy"] == "phrase")
+        check("a quoted query returns phrase matches only (no graph files)",
+              all(r.get("strategy") == "phrase" for r in
+                  c.call("memo_search", {"query": '"Demo Hackathon"', "scope": "vault"})
+                  ["result"]["structuredContent"]["results"]))
         for term in ("خالد", "تجريبية"):
             check(f"arabic query '{term}' returns hits",
                   c.call("memo_search", {"query": term})
@@ -354,7 +358,36 @@ def run() -> int:
               c.call("memo_search", {"query": "uniquetokenzzz"})
               ["result"]["structuredContent"]["count"] == 0,
               "regression: stale rows survive")
-        db = sqlite3.connect(vault / ".cache" / "memory.db")
+        # index v2: sections, Arabic folding, several phrasings, raw pastes skipped
+        probe = vault / "zz-section-probe.md"
+        probe.write_text(
+            "# Section Probe\n\n" + "Intro filler sentence. " * 20 + "\n\n"
+            "## Billing notes\n\n" + "zzbillingtoken renews monthly. " * 15 + "\n\n"
+            "## أرشيف القنافذ\n\n" + "ملاحظة عن إطعام القنافذ. " * 15 + "\n")
+        hit = c.call("memo_search", {"query": "zzbillingtoken", "scope": "vault"}
+                     )["result"]["structuredContent"]["results"][0]
+        check("search result names the matching section and line",
+              hit["path"] == "zz-section-probe.md" and hit["section"] == "Billing notes"
+              and hit["line"] > 3, str(hit))
+        folded = c.call("memo_search", {"query": "ارشيف القنافذ", "scope": "vault"}
+                        )["result"]["structuredContent"]["results"]
+        check("hamza-less Arabic spelling finds the hamza spelling",
+              bool(folded) and folded[0]["path"] == "zz-section-probe.md"
+              and folded[0]["section"] == "أرشيف القنافذ", str(folded[:1]))
+        multi = c.call("memo_search", {"query": "nothingmatcheszzq", "queries": ["zzbillingtoken"],
+                                       "scope": "vault"})["result"]["structuredContent"]
+        check("an extra phrasing in `queries` is searched too",
+              multi["count"] > 0 and multi["results"][0]["path"] == "zz-section-probe.md")
+        probe.unlink()
+        pasted = vault / "sessions" / "zz-probe" / "pasted_content-zz.md"
+        pasted.parent.mkdir(parents=True, exist_ok=True)
+        pasted.write_text("# Paste\n\nzzpastedtoken raw text\n")
+        check("raw pasted-content files are not indexed",
+              c.call("memo_search", {"query": "zzpastedtoken", "scope": "vault"})
+              ["result"]["structuredContent"]["count"] == 0)
+        pasted.unlink()
+        pasted.parent.rmdir()
+        db = sqlite3.connect(next((vault / ".cache").glob("memory.v*.db")))
         rows = [r[0] for r in db.execute("SELECT path FROM docs_meta")]
         db.close()
         check("index has no rows for missing files",

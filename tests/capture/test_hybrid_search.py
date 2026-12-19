@@ -68,6 +68,40 @@ class TestHybridSearchAndHygiene(unittest.TestCase):
         hits_arabic = search.search(self.conn, "شركة تجريبية")
         self.assertTrue(any(h["id"] == ids[0] for h in hits_arabic))
 
+    def test_search_keys_and_arabic_spelling(self) -> None:
+        sess = state.upsert_session(self.conn, "hyb-sess-keys", project="demo-repo")
+        obs = parser.Observation(
+            type="change",
+            title="Renewed the Anthropic plan for another month",
+            subtitle="",
+            facts=["Billing date moved to the 14th"],
+            narrative="Paid the invoice.",
+            concepts=[],
+            keys=["claude subscription", "اشتراك كلود", "الأمن السيبراني"],
+            files_read=[],
+            files_modified=[],
+        )
+        other = parser.Observation(
+            type="change", title="Unrelated refactor of the worker loop", subtitle="",
+            facts=["Fact"], narrative="N", concepts=[], files_read=[], files_modified=[])
+        ids = store.save_observations(self.conn, sess, 1, [obs, other], tokens=10, model="test")
+
+        # Found by words that exist only in its search keys, in either language.
+        self.assertEqual(search.search(self.conn, "اشتراك كلود")[0]["id"], ids[0])
+        self.assertEqual(search.search(self.conn, "claude subscription")[0]["id"], ids[0])
+        # A hamza-less spelling still finds the hamza spelling.
+        self.assertEqual(search.search(self.conn, "الامن السيبراني")[0]["id"], ids[0])
+        # Extra phrasings vote too.
+        hits = search.search(self.conn, "وش صار", queries=["claude subscription"])
+        self.assertEqual(hits[0]["id"], ids[0])
+        # The keys survive the round trip through the sidecar row.
+        row = self.conn.execute("SELECT * FROM observations WHERE id = ?", (ids[0],)).fetchone()
+        self.assertEqual(state.loads(row["search_keys"])[0], "claude subscription")
+
+        search.delete_observation(self.conn, ids[0])
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM observation_keys WHERE rowid = ?", (ids[0],)).fetchone()[0], 0)
+
     def test_delete_observation_and_deduplicate(self) -> None:
         sess = state.upsert_session(self.conn, "hyb-sess-2", project="demo-repo")
         obs1 = parser.Observation(

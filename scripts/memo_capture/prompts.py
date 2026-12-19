@@ -20,9 +20,21 @@ from . import privacy
 from .paths import vault_dir
 
 LANGUAGES = {
-    "en": "ALWAYS write titles, facts, narratives and summaries in English — even when the user prompt is Arabic. Never use Arabic in titles or memory fields. Chat replies to the user are separate; observer memory is English only.",
+    "en": "ALWAYS write titles, facts, narratives and summaries in English — even when the user prompt is Arabic. Never use Arabic in titles or memory fields, with one exception: <keys> carries Arabic search phrases beside the English ones. Chat replies to the user are separate; observer memory is English only.",
     "ar": "اكتب العناوين والحقائق والسرد بالعربية الفصحى البسيطة، واترك أسماء الملفات والأوامر والمنتجات كما هي.",
 }
+
+
+# Search keys replace an embedding model for most recall: the observer already
+# reads every event, so it names the words a later search will use, in both
+# languages. Modes may override both strings (prompts.keys, prompts.key_placeholder).
+KEYS_GUIDANCE = (
+    "**keys**: 5 to 8 short search phrases (1 to 3 words each) that someone would type months "
+    "later to find this observation and that are not already in its title: synonyms, the "
+    "everyday name of the thing, the product or client it concerns. Write about half of them "
+    "in Arabic the way the owner speaks (Saudi dialect, e.g. اشتراك كلود, تجديد الدومين, "
+    "رفع الموقع) and the rest in English. Lowercase. No sentences.")
+KEY_PLACEHOLDER = "[search phrase, English or Arabic]"
 
 
 @functools.lru_cache(maxsize=4)
@@ -42,6 +54,8 @@ def _observation_skeleton(p: Dict[str, str]) -> str:
         f"  <facts>\n    <fact>{p['fact_placeholder']}</fact>\n    <fact>{p['fact_placeholder']}</fact>\n  </facts>\n"
         f"  <narrative>{p['narrative_placeholder']}</narrative>\n"
         f"  <concepts>\n    <concept>{p['concept_placeholder']}</concept>\n  </concepts>\n"
+        f"  <keys>\n    <key>{p.get('key_placeholder', KEY_PLACEHOLDER)}</key>\n"
+        f"    <key>{p.get('key_placeholder', KEY_PLACEHOLDER)}</key>\n  </keys>\n"
         f"  <files_read>\n    <file>{p['file_placeholder']}</file>\n  </files_read>\n"
         f"  <files_modified>\n    <file>{p['file_placeholder']}</file>\n  </files_modified>\n"
         "</observation>"
@@ -72,7 +86,7 @@ def _request_block(user_prompt: str, when: Optional[str]) -> str:
 def _guidance(p: Dict[str, str], language: str) -> str:
     return "\n\n".join([
         p["owner"], p["role"], p["location"], p["record"], p["skip"],
-        p["types"], p["concepts"], p["fields"], LANGUAGES.get(language, LANGUAGES["en"]),
+        p["types"], p["concepts"], p.get("keys", KEYS_GUIDANCE), p["fields"], LANGUAGES.get(language, LANGUAGES["en"]),
         privacy.REDACTION_HINT,
         p["output_header"], _observation_skeleton(p), p["footer"],
     ])

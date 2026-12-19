@@ -25,6 +25,7 @@ class Observation:
     facts: List[str] = field(default_factory=list)
     narrative: str = ""
     concepts: List[str] = field(default_factory=list)
+    keys: List[str] = field(default_factory=list)
     files_read: List[str] = field(default_factory=list)
     files_modified: List[str] = field(default_factory=list)
 
@@ -77,6 +78,21 @@ def _items(body: str, parent: str, child: str) -> List[str]:
     return out
 
 
+def _keys(body: str) -> List[str]:
+    """Search keys: <key> children, or one comma/newline separated list."""
+    items = _items(body, "keys", "key")
+    if not items:
+        flat = _tag(body, "keys")
+        items = [k.strip() for k in re.split(r"[,،\n]+", flat) if k.strip() and not k.strip().startswith("[")]
+    out, seen = [], set()
+    for item in items:
+        item = re.sub(r"\s+", " ", item)[:60]
+        if item.lower() not in seen:
+            seen.add(item.lower())
+            out.append(item)
+    return out[:10]
+
+
 def parse(text: str, valid_types: Optional[List[str]] = None,
           valid_concepts: Optional[List[str]] = None) -> Reply:
     text = text or ""
@@ -102,7 +118,7 @@ def parse(text: str, valid_types: Optional[List[str]] = None,
         reply.observations.append(Observation(
             type=obs_type or "change", title=title, subtitle=_tag(body, "subtitle"),
             facts=_items(body, "facts", "fact"), narrative=_tag(body, "narrative"),
-            concepts=concepts[:5], files_read=_items(body, "files_read", "file"),
+            concepts=concepts[:5], keys=_keys(body), files_read=_items(body, "files_read", "file"),
             files_modified=_items(body, "files_modified", "file")))
     skip = _SKIP.search(text)
     if skip and not reply.observations and reply.summary is None:

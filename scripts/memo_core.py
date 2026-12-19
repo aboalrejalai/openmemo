@@ -26,6 +26,7 @@ import re
 import sys
 import json
 import errno
+import hashlib
 import shutil
 import logging
 import sqlite3
@@ -59,7 +60,11 @@ _DEFAULT_VAULT = (
 
 VAULT_DIR: Path = Path(env("VAULT") or _DEFAULT_VAULT).expanduser().resolve()
 CACHE_DIR: Path = VAULT_DIR / ".cache"
-DB_PATH: Path = CACHE_DIR / "memory.db"
+# Bump when the index schema or what is indexed changes. Each version has its
+# own file, so a process still running older code keeps its own index and the
+# two never write each other's tables. The index is a cache of the Markdown.
+INDEX_VERSION = 2
+DB_PATH: Path = CACHE_DIR / f"memory.v{INDEX_VERSION}.db"
 LOCK_PATH: Path = CACHE_DIR / "memo.lock"
 GRAPH_PATH: Path = VAULT_DIR / "graph" / "entities.json"
 TIMELINE_PATH: Path = VAULT_DIR / "timeline.md"
@@ -258,6 +263,8 @@ def vault_lock(timeout: float = 10.0):
 
 def atomic_write(path: Path, text: str) -> None:
     """Write via temp file + os.replace so a crash can never truncate a file."""
+    global _LAST_SYNC
+    _LAST_SYNC = 0.0          # the next search re-checks the files at once
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".memo-", suffix=".tmp")
     try:
@@ -401,6 +408,17 @@ def git_commit_change(subject: str, paths: Sequence[Union[str, Path]]) -> Option
 # SQLite FTS5 index
 # ----------------------------------------------------------------------
 
+# Raw text pasted into a session. It is kept in the vault and in git, but it is
+# not memory, and it used to crowd curated notes out of the results.
+SKIP_INDEX_PATTERNS = (
+    re.compile(r"^sessions/(?:.*/)?pasted_content-[^/]*\.md$"),
+)
+
+SECTION_MIN_CHARS = 300      # a shorter section is merged into the one before it
+SECTION_MAX_CHARS = 6000     # a longer one is cut at paragraph boundaries
+SECTION_PIECE_CHARS = 4000
+
+
 def check_fts5() -> None:
     """Fail loudly on stderr if this Python's SQLite lacks FTS5."""
     try:
@@ -426,25 +444,38 @@ def has_trigram() -> bool:
 
 
 _TRIGRAM = None
+_LAST_SYNC = 0.0
+_LAST_STATS: Optional[Dict[str, int]] = None
+_INDEX_TABLES = ("docs_fts", "docs_trigram", "docs_sections", "docs_meta", "docs_props")
 
 
-def get_db() -> sqlite3.Connection:
-    """Open the index, creating schema on first use."""
-    global _TRIGRAM
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("PRAGMA journal_mode=WAL;")
+def _create_schema(conn: sqlite3.Connection) -> None:
+    # One row per section of a note (see split_sections), so a search returns
+    # the part that matched instead of a whole file. `norm` holds the folded
+    # Arabic word forms of the section (see arabic_folds).
     conn.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
-            path, title, content,
+            path, title, heading, content, norm,
             tokenize='porter unicode61'
         );
     """)
     conn.execute("""
+        CREATE TABLE IF NOT EXISTS docs_sections (
+            id INTEGER PRIMARY KEY,
+            path TEXT NOT NULL,
+            idx INTEGER NOT NULL,
+            heading TEXT,
+            line INTEGER,
+            digest TEXT
+        );
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS docs_sections_path ON docs_sections(path);")
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS docs_meta (
             path TEXT PRIMARY KEY,
             mtime REAL,
-            title TEXT
+            title TEXT,
+            day TEXT
         );
     """)
     conn.execute("""
@@ -456,22 +487,66 @@ def get_db() -> sqlite3.Connection:
             tags TEXT
         );
     """)
-    if _TRIGRAM is None:
-        _TRIGRAM = has_trigram()
     if _TRIGRAM:
-        # Substring-capable mirror. porter/unicode61 only matches whole Arabic
-        # words, so `مكتبة` would never match `المكتبة` without this.
+        # Substring-capable mirror, same rowid as docs_fts. porter/unicode61
+        # only matches whole Arabic words, so `مكتبة` would never match `المكتبة`.
         conn.execute("""
             CREATE VIRTUAL TABLE IF NOT EXISTS docs_trigram USING fts5(
-                path, title, content,
-                tokenize='trigram'
+                content, tokenize='trigram'
             );
         """)
+
+
+def _reset_index(conn: sqlite3.Connection) -> None:
+    """Drop and recreate the index tables, then give the freed pages back."""
+    global _LAST_SYNC
+    with conn:
+        for table in _INDEX_TABLES:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+        _create_schema(conn)
+        conn.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES ('version', ?)",
+                     (str(INDEX_VERSION),))
+    try:
+        conn.execute("VACUUM")
+    except sqlite3.OperationalError as exc:   # another process is reading: next reset compacts
+        log.debug("index vacuum skipped: %s", exc)
+    _LAST_SYNC = 0.0
+    log.info("search index reset to version %s", INDEX_VERSION)
+
+
+def _drop_older_indexes() -> None:
+    """Remove index files left by earlier versions (memory.db grew to 1.9 GB of
+    free pages before version 2). A process still on old code rebuilds its own."""
+    for old in CACHE_DIR.glob("memory*.db*"):
+        if old.name.startswith(DB_PATH.name):
+            continue
+        try:
+            old.unlink()
+            log.info("removed old index file %s", old.name)
+        except OSError:
+            pass
+
+
+def get_db() -> sqlite3.Connection:
+    """Open the index, creating or upgrading the schema on first use."""
+    global _TRIGRAM
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    fresh = not DB_PATH.exists()
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)
+    if fresh:
+        _drop_older_indexes()
+    conn.execute("PRAGMA journal_mode=WAL;")
+    if _TRIGRAM is None:
+        _TRIGRAM = has_trigram()
+    conn.execute("CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT)")
+    row = conn.execute("SELECT value FROM index_meta WHERE key = 'version'").fetchone()
+    if row is None or row[0] != str(INDEX_VERSION):
+        _reset_index(conn)
     return conn
 
 
 def parse_frontmatter_props(content: str) -> Dict[str, Any]:
-    """Extract type/status/entity_id/tags from YAML frontmatter if present."""
+    """Extract type/status/entity_id/tags (and dates) from YAML frontmatter if present."""
     if not content.startswith("---\n"):
         return {}
     end = content.find("\n---\n", 4)
@@ -488,7 +563,8 @@ def parse_frontmatter_props(content: str) -> Dict[str, Any]:
             continue
         key, val = raw.split(":", 1)
         key, val = key.strip(), val.strip()
-        if key not in ("type", "status", "entity_id", "tags", "title", "index"):
+        if key not in ("type", "status", "entity_id", "tags", "title", "index",
+                       "updated", "created", "date"):
             continue
         if key == "tags":
             if val.startswith("[") and val.endswith("]"):
@@ -537,110 +613,296 @@ def should_index(rel_path: str, props: Optional[Dict[str, Any]] = None) -> bool:
     """Whether a markdown file belongs in FTS / docs_props."""
     if rel_path in SKIP_INDEX_FILES:
         return False
+    if any(p.match(rel_path) for p in SKIP_INDEX_PATTERNS):
+        return False
     if props and props.get("index") is False:
         return False
     return True
 
 
-def sync_index(conn: Optional[sqlite3.Connection] = None) -> Dict[str, int]:
-    """Incrementally reindex changed files and purge rows for deleted ones."""
+# ---- Arabic folding --------------------------------------------------
+
+_AR_MARKS = re.compile("[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
+_AR_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي",
+                          "ة": "ه", "ؤ": "و", "ئ": "ي"})
+_AR_WORD = re.compile("[\u0621-\u064a\u0671-\u06d3]{2,}")
+_AR_ARTICLES = ("وال", "بال", "فال", "كال", "لل", "ال")
+
+
+def strip_ar_marks(text: str) -> str:
+    """Remove Arabic diacritics and tatweel; letters are left as written."""
+    return _AR_MARKS.sub("", text)
+
+
+def normalize_ar(text: str) -> str:
+    """Fold the spellings Arabic writers mix freely: أ/إ/آ → ا, ة → ه, ى → ي,
+    ؤ → و, ئ → ي, and no diacritics. Non-Arabic text is unchanged."""
+    return strip_ar_marks(text).translate(_AR_FOLD)
+
+
+def _ar_forms(word: str) -> List[str]:
+    """The word itself, its folded spelling, and both without a leading article."""
+    forms = [word]
+    folded = normalize_ar(word)
+    if folded not in forms:
+        forms.append(folded)
+    for base in (word, folded):
+        for article in _AR_ARTICLES:
+            if base.startswith(article) and len(base) - len(article) >= 3:
+                bare = base[len(article):]
+                if bare not in forms:
+                    forms.append(bare)
+                break
+    return forms
+
+
+def arabic_folds(text: str) -> str:
+    """Folded forms of the Arabic words in `text` that differ from how they are
+    written. Indexed beside the original, so `الامن` finds `الأمن` and `هاكاثون`
+    finds `الهاكاثون`, while snippets still show the text as written."""
+    out: List[str] = []
+    seen = set()
+    for word in _AR_WORD.findall(strip_ar_marks(text)):
+        for form in _ar_forms(word)[1:]:
+            if form not in seen:
+                seen.add(form)
+                out.append(form)
+    return " ".join(out)
+
+
+# ---- Sections --------------------------------------------------------
+
+_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
+
+
+def split_sections(content: str) -> List[Tuple[str, int, str]]:
+    """Cut a note into (heading, first_line, text) sections at #, ## and ###.
+
+    Frontmatter and anything before the first heading form the first section.
+    Headings inside code fences are ignored. Short sections join the one
+    before them; very long ones are cut at paragraph boundaries.
+    """
+    raw: List[List[Any]] = [["", 1, []]]
+    in_fence = False
+    in_front = content.startswith("---\n")
+    for number, line in enumerate(content.split("\n"), 1):
+        stripped = line.lstrip()
+        if in_front:
+            raw[-1][2].append(line)
+            if number > 1 and line.strip() == "---":
+                in_front = False
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+        match = None if in_fence else _HEADING_RE.match(line)
+        if match:
+            raw.append([match.group(2).strip(), number, [line]])
+        else:
+            raw[-1][2].append(line)
+
+    merged: List[List[Any]] = []
+    for heading, line_no, lines in raw:
+        text = "\n".join(lines).strip()
+        if not text:
+            continue
+        if merged and len(text) < SECTION_MIN_CHARS:
+            merged[-1][2] += "\n\n" + text
+        else:
+            merged.append([heading, line_no, text])
+
+    out: List[Tuple[str, int, str]] = []
+    for heading, line_no, text in merged:
+        if len(text) <= SECTION_MAX_CHARS:
+            out.append((heading, line_no, text))
+            continue
+        piece: List[str] = []
+        size = 0
+        offset = 0
+        start_line = line_no
+        for para in text.split("\n\n"):
+            while len(para) > SECTION_PIECE_CHARS:      # one giant paragraph (a pasted blob)
+                if piece:
+                    out.append((heading, start_line, "\n\n".join(piece)))
+                    piece, size = [], 0
+                out.append((heading, line_no + offset, para[:SECTION_PIECE_CHARS]))
+                para = para[SECTION_PIECE_CHARS:]
+            if piece and size + len(para) > SECTION_PIECE_CHARS:
+                out.append((heading, start_line, "\n\n".join(piece)))
+                piece, size = [], 0
+            if not piece:
+                start_line = line_no + offset
+            piece.append(para)
+            size += len(para) + 2
+            offset += para.count("\n") + 2
+        if piece:
+            out.append((heading, start_line, "\n\n".join(piece)))
+    return out or [("", 1, content.strip())]
+
+
+_DAY_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def _note_day(rel_path: str, props: Dict[str, Any], mtime: float) -> str:
+    """The date a note speaks for: frontmatter, then a dated folder, then mtime."""
+    for key in ("updated", "date", "created"):
+        match = _DAY_RE.search(str(props.get(key) or ""))
+        if match:
+            return match.group(1)
+    match = _DAY_RE.search(rel_path)
+    if match:
+        return match.group(1)
+    return datetime.date.fromtimestamp(mtime).isoformat()
+
+
+def _walk_markdown() -> Dict[str, Tuple[str, float]]:
+    """rel_path -> (absolute path, mtime) for every indexable markdown file.
+
+    One scandir pass. iter_markdown_files() + resolve() + stat() per file cost
+    about 35 ms on 1,600 notes, which was most of every search.
+    """
+    root = str(VAULT_DIR)
+    found: Dict[str, Tuple[str, float]] = {}
+    stack = [(root, "")]
+    while stack:
+        folder, prefix = stack.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if name not in SKIP_DIRS and not name.startswith("."):
+                        stack.append((entry.path, prefix + name + "/"))
+                    continue
+                if not name.endswith(".md"):
+                    continue
+                if entry.is_symlink():
+                    try:                               # only links that stay in the vault
+                        rel = rel_to_vault(Path(entry.path))
+                    except ValueError:
+                        continue
+                else:
+                    rel = prefix + name
+                found[rel] = (entry.path, entry.stat().st_mtime)
+            except OSError:
+                continue
+    return found
+
+
+def sync_index(conn: Optional[sqlite3.Connection] = None, *, force: bool = False) -> Dict[str, int]:
+    """Incrementally reindex changed files and purge rows for deleted ones.
+
+    With MEMO_SYNC_TTL set above 0, a call within that many seconds of the last full check in
+    this process returns at once; any write through this module clears that.
+    """
+    global _LAST_SYNC, _LAST_STATS
+    import time as _time
+    ttl = float(env("SYNC_TTL", "0") or 0)
+    if (not force and _LAST_STATS is not None and ttl > 0
+            and _time.monotonic() - _LAST_SYNC < ttl):
+        return {"added": 0, "updated": 0, "purged": 0, "total": _LAST_STATS["total"]}
+
     own = conn is None
     conn = conn or get_db()
     added = updated = purged = 0
-
-    on_disk: Dict[str, Path] = {}
-    for p in iter_markdown_files():
-        try:
-            on_disk[rel_to_vault(p)] = p
-        except ValueError:
-            continue
+    on_disk = _walk_markdown()
 
     try:
-        with conn:
-            for rel_path, p in on_disk.items():
-                if rel_path in SKIP_INDEX_FILES:
-                    row = conn.execute(
-                        "SELECT mtime FROM docs_meta WHERE path = ?", (rel_path,)
-                    ).fetchone()
-                    if row is not None:
-                        _delete_indexed(conn, rel_path)
-                        purged += 1
-                        log.info("excluded from index: %s", rel_path)
-                    continue
+        known = dict(conn.execute("SELECT path, mtime FROM docs_meta"))
+        changed = [rel for rel, (_p, mtime) in on_disk.items()
+                   if rel not in known or known[rel] < mtime]
+        stale = [rel for rel in known if rel not in on_disk]
+        if changed or stale:
+            with conn:
+                for rel_path in changed:
+                    abs_path, mtime = on_disk[rel_path]
+                    was_indexed = rel_path in known
+                    if rel_path in SKIP_INDEX_FILES or not should_index(rel_path):
+                        if was_indexed:
+                            _delete_indexed(conn, rel_path)
+                            purged += 1
+                        continue
+                    try:
+                        with open(abs_path, encoding="utf-8", errors="replace") as fh:
+                            content = fh.read()
+                    except OSError:
+                        continue
+                    props = parse_frontmatter_props(content)
+                    if not should_index(rel_path, props):
+                        if was_indexed:
+                            _delete_indexed(conn, rel_path)
+                            purged += 1
+                            log.info("excluded from index: %s", rel_path)
+                        continue
 
-                try:
-                    mtime = p.stat().st_mtime
-                except OSError:
-                    continue
+                    m = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
+                    title = props.get("title") or (m.group(1).strip() if m else Path(rel_path).stem)
 
-                row = conn.execute(
-                    "SELECT mtime FROM docs_meta WHERE path = ?", (rel_path,)
-                ).fetchone()
-                if row is not None and row[0] >= mtime:
-                    continue
-
-                content = p.read_text(encoding="utf-8", errors="replace")
-                props = parse_frontmatter_props(content)
-                if not should_index(rel_path, props):
-                    if row is not None:
-                        _delete_indexed(conn, rel_path)
-                        purged += 1
-                        log.info("excluded from index: %s", rel_path)
-                    continue
-
-                m = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
-                title = props.get("title") or (m.group(1).strip() if m else p.stem)
-
-                _delete_indexed(conn, rel_path)
-                conn.execute(
-                    "INSERT INTO docs_fts(path, title, content) VALUES (?, ?, ?)",
-                    (rel_path, title, content),
-                )
-                if _TRIGRAM:
+                    _delete_indexed(conn, rel_path)
+                    for idx, (heading, line_no, text) in enumerate(split_sections(content)):
+                        digest = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+                        cur = conn.execute(
+                            "INSERT INTO docs_sections(path, idx, heading, line, digest) "
+                            "VALUES (?, ?, ?, ?, ?)", (rel_path, idx, heading, line_no, digest))
+                        rowid = cur.lastrowid
+                        conn.execute(
+                            "INSERT INTO docs_fts(rowid, path, title, heading, content, norm) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (rowid, rel_path, title, heading, text,
+                             arabic_folds(f"{title} {heading} {text}")))
+                        if _TRIGRAM:
+                            conn.execute("INSERT INTO docs_trigram(rowid, content) VALUES (?, ?)",
+                                         (rowid, f"{title}\n{heading}\n{text}"))
                     conn.execute(
-                        "INSERT INTO docs_trigram(path, title, content) VALUES (?, ?, ?)",
-                        (rel_path, title, content),
-                    )
-                conn.execute(
-                    "INSERT INTO docs_meta(path, mtime, title) VALUES (?, ?, ?)",
-                    (rel_path, mtime, title),
-                )
-                tags = props.get("tags") or []
-                conn.execute(
-                    "INSERT INTO docs_props(path, type, status, entity_id, tags) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (
-                        rel_path,
-                        props.get("type"),
-                        props.get("status"),
-                        props.get("entity_id"),
-                        json.dumps(tags, ensure_ascii=False) if tags else "[]",
-                    ),
-                )
-                if row is None:
-                    added += 1
-                else:
-                    updated += 1
+                        "INSERT INTO docs_meta(path, mtime, title, day) VALUES (?, ?, ?, ?)",
+                        (rel_path, mtime, title, _note_day(rel_path, props, mtime)))
+                    tags = props.get("tags") or []
+                    conn.execute(
+                        "INSERT INTO docs_props(path, type, status, entity_id, tags) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (rel_path, props.get("type"), props.get("status"), props.get("entity_id"),
+                         json.dumps(tags, ensure_ascii=False) if tags else "[]"))
+                    if was_indexed:
+                        updated += 1
+                    else:
+                        added += 1
 
-            # Purge: rows whose file no longer exists on disk.
-            known = {r[0] for r in conn.execute("SELECT path FROM docs_meta")}
-            for stale in known - set(on_disk):
-                _delete_indexed(conn, stale)
-                purged += 1
-                log.info("purged deleted file from index: %s", stale)
+                # Purge: rows whose file no longer exists on disk.
+                for rel_path in stale:
+                    _delete_indexed(conn, rel_path)
+                    purged += 1
+                    log.info("purged deleted file from index: %s", rel_path)
     finally:
         if own:
             conn.close()
 
-    return {"added": added, "updated": updated, "purged": purged, "total": len(on_disk)}
+    _LAST_SYNC = _time.monotonic()
+    _LAST_STATS = {"added": added, "updated": updated, "purged": purged, "total": len(on_disk)}
+    if added or updated:
+        _kick_embedder()
+    return dict(_LAST_STATS)
 
 
 def _delete_indexed(conn: sqlite3.Connection, rel_path: str) -> None:
-    conn.execute("DELETE FROM docs_fts WHERE path = ?", (rel_path,))
+    ids = [r[0] for r in conn.execute("SELECT id FROM docs_sections WHERE path = ?", (rel_path,))]
+    for rowid in ids:
+        conn.execute("DELETE FROM docs_fts WHERE rowid = ?", (rowid,))
+        if _TRIGRAM:
+            conn.execute("DELETE FROM docs_trigram WHERE rowid = ?", (rowid,))
+    conn.execute("DELETE FROM docs_sections WHERE path = ?", (rel_path,))
     conn.execute("DELETE FROM docs_meta WHERE path = ?", (rel_path,))
     conn.execute("DELETE FROM docs_props WHERE path = ?", (rel_path,))
-    if _TRIGRAM:
-        conn.execute("DELETE FROM docs_trigram WHERE path = ?", (rel_path,))
+
+
+def _kick_embedder() -> None:
+    """Notes changed: let the optional embedder catch up in the background."""
+    try:
+        import memo_embed
+        memo_embed.kick()
+    except Exception as exc:   # embeddings are optional; search never depends on them
+        log.debug("embedder not started: %s", exc)
 
 
 # ----------------------------------------------------------------------
@@ -649,82 +911,241 @@ def _delete_indexed(conn: sqlite3.Connection, rel_path: str) -> None:
 
 _TERM_RE = re.compile(r"\w+", re.UNICODE)
 
+# Words that carry no meaning in a question. ANDing them made a long question
+# take 800 ms and match on "the" and "to".
+STOP_WORDS = frozenset("""
+a an the is are was were be been am do does did to of in on at for from by with and or
+i me my we our you your it its this that these those what which who whom where when why how
+there here as if then than so can could should would will shall may might must have has had
+about into
+في من على الى عن مع هل ما وش ايش اللي الذي التي هذا هذه ذا كل او ولا يا انا انت هو هي
+كان لي له متى وين كيف ليش كم لو بس حق عندي ثم قد ان انه
+""".split())
+
+# How much each way of matching counts in the fused ranking.
+STRATEGY_WEIGHTS = {
+    "phrase": 1.0, "exact": 1.0, "all-terms": 1.0, "any-term": 0.7, "graph-file": 1.5,
+    "semantic": 2.0, "graph-alias": 0.5, "substring": 0.5, "prefix": 0.4,
+}
+# Reciprocal rank fusion constant. 10, not the usual 60: the keyword rankings
+# repeat each other, so a note that is first in one ranking (the semantic one,
+# for an Arabic question about an English note) has to count for more than a
+# note that is tenth in four. On docs/search-eval.json: hit@5 85% -> 92.5%.
+_RRF_K = 10
+_CANDIDATES = 60
+
 
 def _fts_literal(term: str) -> str:
     """Quote a term as an FTS5 string literal (neutralises -, :, *, (, NEAR...)."""
     return '"' + term.replace('"', '""') + '"'
 
 
-def build_fts_queries(raw: str) -> List[Tuple[str, str, str]]:
-    """Ordered (strategy, table, fts_query) ladder, tried until one matches.
+def query_terms(raw: str) -> Tuple[List[str], List[str]]:
+    """(all terms, terms that carry meaning). Falls back to all when nothing is left."""
+    terms = _TERM_RE.findall(strip_ar_marks(raw))
+    content = [t for t in terms if normalize_ar(t).lower() not in STOP_WORDS]
+    return terms, (content or terms)
 
-    The old implementation wrapped the whole query in quotes, making every
-    search a literal phrase search — so a natural two-word question returned
-    nothing unless those words happened to be adjacent.
+
+def term_variants(term: str) -> List[str]:
+    """A term plus, for Arabic, its folded spelling and article-free forms."""
+    return _ar_forms(term) if _AR_WORD.search(term) else [term]
+
+
+def _group(term: str) -> str:
+    forms = [_fts_literal(v) for v in term_variants(term)]
+    return forms[0] if len(forms) == 1 else "(" + " OR ".join(forms) + ")"
+
+
+_GRAPH_CACHE: Dict[str, Any] = {"mtime": None, "entities": [], "df": {}}
+
+
+def _word_keys(text: str) -> List[str]:
+    """Comparable word forms of a name: lowercased, Arabic folded, article-free."""
+    keys: List[str] = []
+    for word in _TERM_RE.findall(strip_ar_marks(text).lower()):
+        for form in term_variants(word):
+            form = normalize_ar(form)
+            if form not in keys:
+                keys.append(form)
+    return keys
+
+
+def _graph_entities() -> List[Dict[str, Any]]:
+    """graph/entities.json, re-read only when the file changes."""
+    try:
+        mtime = GRAPH_PATH.stat().st_mtime
+    except OSError:
+        return []
+    if _GRAPH_CACHE["mtime"] != mtime:
+        try:
+            data = json.loads(GRAPH_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        entities = []
+        df: Dict[str, int] = {}
+        for ent in data.get("entities") or []:
+            names = [str(ent.get(k) or "").strip() for k in ("id", "name", "name_ar")]
+            names += [str(a).strip() for a in (ent.get("aliases") or []) if a]
+            names = [n for n in names if n]
+            words = set()
+            for name in names:
+                words.update(w for w in _word_keys(name) if len(w) >= 3 and w not in STOP_WORDS)
+            for word in words:
+                df[word] = df.get(word, 0) + 1
+            entities.append({
+                "names": names,
+                "phrases": [" ".join(_TERM_RE.findall(normalize_ar(n).lower())) for n in names],
+                "words": words,
+                "id": str(ent.get("id") or "").strip(),
+                "file": str(ent.get("file") or "").strip(),
+            })
+        _GRAPH_CACHE.update({"mtime": mtime, "entities": entities, "df": df})
+    return _GRAPH_CACHE["entities"]
+
+
+def graph_named(raw: str) -> List[Tuple[float, Dict[str, Any]]]:
+    """Graph entities the query names, strongest first, as (strength, entity).
+
+    A whole name or alias found in the query is the strongest match (2.0). A
+    single shared word counts by how rare it is across the graph, so a word
+    that only one entity's name carries finds that entity, while `هاكاثون`,
+    shared by every hackathon, selects none of them on its own. Words match
+    whole: `out` does not name an entity whose name merely contains it.
+    """
+    entities = _graph_entities()
+    df = _GRAPH_CACHE["df"]
+    q_words = set(_word_keys(raw))
+    q_flat = " " + " ".join(_TERM_RE.findall(normalize_ar(raw).lower())) + " "
+    named: List[Tuple[float, Dict[str, Any]]] = []
+    for ent in entities:
+        value = 0.0
+        if any(len(p) >= 3 and f" {p} " in q_flat for p in ent["phrases"]):
+            value += 2.0
+        value += sum(1.0 / df.get(w, 1) for w in ent["words"] & q_words)
+        if value >= 0.2:
+            named.append((value, ent))
+    named.sort(key=lambda item: -item[0])
+    return named
+
+
+def graph_matches(raw: str) -> Tuple[List[str], List[str]]:
+    """Entities the query names: (extra search terms, their dossier files)."""
+    q_words = set(_word_keys(raw))
+    extra: List[str] = []
+    files: List[str] = []
+    for value, ent in graph_named(raw):
+        if ent["file"] and ent["file"] not in files:
+            files.append(ent["file"])
+        if value >= 1.0:
+            for name in ent["names"]:
+                for sub in _TERM_RE.findall(name):
+                    if normalize_ar(sub).lower() not in q_words and sub not in extra:
+                        extra.append(sub)
+    return extra[:16], files[:6]
+
+
+def build_fts_queries(raw: str) -> List[Tuple[str, str, str]]:
+    """Every (strategy, table, fts_query) to run for a query.
+
+    All of them run and their rankings are fused (see search). Until index
+    version 2 the first one that matched anything won, so one phrase hit hid
+    every better all-terms hit.
     """
     q = raw.strip()
     if not q:
         return []
 
-    # Strategy 0: user asked for an exact phrase explicitly. Honour it alone.
+    # The user asked for an exact phrase explicitly. Honour it alone.
     if len(q) >= 2 and q.startswith('"') and q.endswith('"'):
-        inner = q[1:-1]
-        return [("phrase", "docs_fts", _fts_literal(inner))]
+        return [("phrase", "docs_fts", _fts_literal(q[1:-1]))]
 
-    terms = _TERM_RE.findall(q)
+    all_terms, terms = query_terms(q)
     if not terms:
         return [("phrase", "docs_fts", _fts_literal(q))]
 
-    quoted = [_fts_literal(t) for t in terms]
-
     ladder: List[Tuple[str, str, str]] = []
+    variants = [v for t in terms for v in term_variants(t)]
+    any_query = " OR ".join(_fts_literal(v) for v in dict.fromkeys(variants))
+
     if len(terms) == 1:
-        ladder.append(("exact", "docs_fts", quoted[0]))
-        ladder.append(("prefix", "docs_fts", quoted[0] + "*"))
+        ladder.append(("exact", "docs_fts", any_query))
     else:
-        ladder.append(("phrase", "docs_fts", _fts_literal(" ".join(terms))))
-        ladder.append(("all-terms", "docs_fts", " AND ".join(quoted)))
-        ladder.append(("any-term", "docs_fts", " OR ".join(quoted)))
-        ladder.append(("prefix", "docs_fts", " OR ".join(t + "*" for t in quoted)))
+        if len(all_terms) <= 6:
+            phrases = [" ".join(all_terms)]
+            folded = " ".join(normalize_ar(t) for t in all_terms)
+            if folded not in phrases:
+                phrases.append(folded)
+            ladder.append(("phrase", "docs_fts", " OR ".join(_fts_literal(p) for p in phrases)))
+        ladder.append(("all-terms", "docs_fts", " AND ".join(_group(t) for t in terms)))
+        ladder.append(("any-term", "docs_fts", any_query))
+    prefixes = [_fts_literal(t) + "*" for t in terms if len(t) >= 3]
+    if prefixes:
+        ladder.append(("prefix", "docs_fts", " OR ".join(prefixes)))
 
     if _TRIGRAM:
-        # Trigram needs >= 3 chars per token to be useful.
-        tri = [t for t in terms if len(t) >= 3]
+        tri = [v for v in dict.fromkeys(variants) if len(v) >= 3]   # trigram needs 3+ chars
         if tri:
-            ladder.append(("substring", "docs_trigram",
-                           " OR ".join(_fts_literal(t) for t in tri)))
+            ladder.append(("substring", "docs_trigram", " OR ".join(_fts_literal(t) for t in tri)))
 
-    # Graph-alias expansion: expand matching entity aliases/bilingual names
-    try:
-        if GRAPH_PATH.exists():
-            gdata = json.loads(GRAPH_PATH.read_text(encoding="utf-8"))
-            q_low = q.lower()
-            t_lows = {t.lower() for t in terms if len(t) >= 2}
-            extra_terms: List[str] = []
-            for ent in gdata.get("entities") or []:
-                cands = [str(ent.get(k) or "").strip() for k in ("id", "name", "name_ar")]
-                cands += [str(a).strip() for a in (ent.get("aliases") or []) if a]
-                cands = [c for c in cands if c]
-                if any(c.lower() in t_lows or (len(c) >= 3 and c.lower() in q_low) for c in cands):
-                    for c in cands:
-                        for st in _TERM_RE.findall(c):
-                            if st.lower() not in t_lows and st not in extra_terms:
-                                extra_terms.append(st)
-            if extra_terms:
-                ladder.append(("graph-alias", "docs_fts",
-                               " OR ".join(_fts_literal(t) for t in (terms + extra_terms)[:16])))
-    except Exception:
-        pass
+    extra, _files = graph_matches(q)
+    if extra:
+        ladder.append(("graph-alias", "docs_fts",
+                       " OR ".join(_fts_literal(t) for t in (terms + extra)[:16])))
     return ladder
 
 
-SEARCH_SQL = """
-    SELECT path, title, snippet({table}, 2, '>>>', '<<<', '...', 15) AS snip
-    FROM {table}
-    WHERE {table} MATCH ?
-    ORDER BY rank
-    LIMIT ?
-"""
+# Curated dossiers outrank session notes and archives that say the same words.
+_PRIOR_SQL = ("(CASE WHEN s.path LIKE 'sessions/%' THEN 0.35 "
+              "WHEN s.path LIKE 'bookmarks/%' OR s.path LIKE 'repo-library/%' THEN 0.7 ELSE 1.0 END)")
+# bm25 column weights: path, title, heading, content, norm.
+# The path comes from docs_sections, not docs_fts: reading a column of the FTS
+# table for every match loads its stored row (the section text). A broad
+# any-term query matches thousands of sections, and that read was most of its
+# cost (7.4 ms -> 1.9 ms on one, same rows in the same order).
+_FTS_SQL = ("SELECT f.rowid, s.path FROM docs_fts f JOIN docs_sections s ON s.id = f.rowid "
+            "WHERE docs_fts MATCH ? "
+            f"ORDER BY bm25(docs_fts, 3.0, 6.0, 4.0, 1.0, 1.0) * {_PRIOR_SQL} LIMIT ?")
+_TRIGRAM_SQL = ("SELECT docs_trigram.rowid, s.path FROM docs_trigram "
+                "JOIN docs_sections s ON s.id = docs_trigram.rowid "
+                "WHERE docs_trigram MATCH ? ORDER BY rank LIMIT ?")
+
+
+def _final_prior(path: str) -> float:
+    if path.startswith("sessions/"):
+        return 0.7
+    if path.startswith(("bookmarks/", "repo-library/")):
+        return 0.85
+    return 1.0
+
+
+def _recency(day: Optional[str], today: datetime.date) -> float:
+    """1.0 for a note dated today, halving every 180 days."""
+    try:
+        age = (today - datetime.date.fromisoformat(str(day)[:10])).days
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.5 ** (max(age, 0) / 180.0)
+
+
+def _semantic_rows(conn: sqlite3.Connection, queries: Sequence[str], limit: int) -> List[Tuple[int, str]]:
+    """Sections nearest in meaning, from the optional embedder. Empty when it is off."""
+    try:
+        import memo_embed
+        refs = memo_embed.search(
+            "section", list(queries), limit=limit,
+            prior=lambda ref: 0.9 if ref.startswith(("bookmarks/", "repo-library/")) else 1.0)
+    except Exception as exc:
+        log.debug("semantic search skipped: %s", exc)
+        return []
+    rows: List[Tuple[int, str]] = []
+    for ref in refs:
+        path, _sep, idx = ref.rpartition("#")
+        row = conn.execute("SELECT id FROM docs_sections WHERE path = ? AND idx = ?",
+                           (path, int(idx or 0))).fetchone()
+        if row:
+            rows.append((row[0], path))
+    return rows
 
 
 def search(
@@ -734,12 +1155,19 @@ def search(
     type: Optional[str] = None,
     status: Optional[str] = None,
     tag: Optional[str] = None,
-) -> Tuple[Optional[str], List[Dict[str, str]]]:
-    """Run the strategy ladder; return (winning_strategy, results).
+    queries: Optional[Sequence[str]] = None,
+) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+    """Search the vault; return (strategy of the top result, results).
+
+    Every match strategy runs for `query` and for each extra phrasing in
+    `queries`, and the rankings are fused with reciprocal rank fusion, then
+    nudged toward curated and recently dated notes. One result per note: its
+    best-matching section, with that section's heading and line.
 
     Optional filters (`type`, `status`, `tag`) constrain results via docs_props
     so agents can ask structured questions like "active Salla clients".
     """
+    asked = [q for q in dict.fromkeys([query, *(queries or [])]) if q and q.strip()][:5]
     conn = get_db()
     try:
         sync_index(conn)
@@ -768,34 +1196,101 @@ def search(
             if not allowed:
                 return None, []
 
-        for strategy, table, fts_query in build_fts_queries(query):
-            if table == "docs_trigram" and not _TRIGRAM:
-                continue
-            try:
-                rows = conn.execute(
-                    SEARCH_SQL.format(table=table),
-                    (fts_query, max(limit * 5, limit)),
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                log.debug("strategy %s rejected by fts5 (%s)", strategy, exc)
-                continue
-            if rows:
-                results = []
-                for r in rows:
-                    if allowed is not None and r[0] not in allowed:
-                        continue
-                    results.append({
-                        "path": r[0],
-                        "title": r[1],
-                        "snippet": r[2].replace("\n", " ").strip(),
-                        "wikilink": r[0][:-3] if r[0].endswith(".md") else r[0],
-                    })
-                    if len(results) >= limit:
-                        break
-                if results:
-                    log.debug("search '%s' matched via strategy=%s", query, strategy)
-                    return strategy, results
-        return None, []
+        candidates = _CANDIDATES if allowed is None else 400
+        score: Dict[str, float] = {}
+        best: Dict[str, Tuple[int, int, Optional[int], str]] = {}   # path -> (order, rank, rowid, strategy)
+        snippet_query: Optional[str] = None
+        order = 0
+
+        def add(strategy: str, rows: Iterable[Tuple[Optional[int], str]]) -> None:
+            nonlocal order
+            order += 1
+            weight = STRATEGY_WEIGHTS.get(strategy, 0.5)
+            seen: set = set()
+            for rowid, path in rows:
+                if path in seen or (allowed is not None and path not in allowed):
+                    continue
+                seen.add(path)
+                rank = len(seen)
+                score[path] = score.get(path, 0.0) + weight / (_RRF_K + rank)
+                if path not in best or (rowid is not None and best[path][2] is None):
+                    best[path] = (order, rank, rowid, best[path][3] if path in best else strategy)
+
+        for q in asked:
+            for strategy, table, fts_query in build_fts_queries(q):
+                if table == "docs_trigram" and not _TRIGRAM:
+                    continue
+                try:
+                    rows = conn.execute(_TRIGRAM_SQL if table == "docs_trigram" else _FTS_SQL,
+                                        (fts_query, candidates)).fetchall()
+                except sqlite3.OperationalError as exc:
+                    log.debug("strategy %s rejected by fts5 (%s)", strategy, exc)
+                    continue
+                if strategy in ("any-term", "exact") or (strategy == "phrase" and snippet_query is None):
+                    snippet_query = fts_query
+                add(strategy, rows)
+            # A quoted query asks for that exact phrase alone: no graph files.
+            quoted = len(q.strip()) >= 2 and q.strip().startswith('"') and q.strip().endswith('"')
+            _extra, files = ([], []) if quoted else graph_matches(q)
+            if files:
+                indexed = [(None, f) for f in files
+                           if conn.execute("SELECT 1 FROM docs_meta WHERE path = ?", (f,)).fetchone()]
+                add("graph-file", indexed)
+        if not (len(asked) == 1 and asked[0].strip().startswith('"')):
+            add("semantic", _semantic_rows(conn, asked, candidates))
+
+        if not score:
+            return None, []
+
+        today = datetime.date.today()
+        meta = {p: (t, d) for p, t, d in conn.execute(
+            "SELECT path, title, day FROM docs_meta WHERE path IN (%s)" % ",".join("?" * len(score)),
+            list(score))}
+        ranked = sorted(
+            score,
+            key=lambda p: -(score[p] * _final_prior(p)
+                            * (1.0 + 0.15 * _recency(meta.get(p, ("", None))[1], today))))
+
+        results: List[Dict[str, Any]] = []
+        for path in ranked[:limit]:
+            _order, _rank, rowid, strategy = best[path]
+            if rowid is None:
+                row = conn.execute("SELECT id FROM docs_sections WHERE path = ? ORDER BY idx LIMIT 1",
+                                   (path,)).fetchone()
+                rowid = row[0] if row else None
+            snippet, heading, line_no = "", "", 1
+            if rowid is not None:
+                sec = conn.execute("SELECT heading, line FROM docs_sections WHERE id = ?",
+                                   (rowid,)).fetchone()
+                if sec:
+                    heading, line_no = sec[0] or "", sec[1] or 1
+                if snippet_query:
+                    try:
+                        hit = conn.execute(
+                            "SELECT snippet(docs_fts, 3, '>>>', '<<<', '...', 24) FROM docs_fts "
+                            "WHERE docs_fts MATCH ? AND rowid = ?", (snippet_query, rowid)).fetchone()
+                        snippet = hit[0] if hit else ""
+                    except sqlite3.OperationalError:
+                        snippet = ""
+                if not snippet or ">>>" not in snippet:
+                    body = conn.execute("SELECT content FROM docs_fts WHERE rowid = ?",
+                                        (rowid,)).fetchone()
+                    text = (body[0] if body else "") or ""
+                    if text.startswith("---\n"):          # skip frontmatter in a plain excerpt
+                        text = text[text.find("\n---\n", 4) + 5:] if "\n---\n" in text[4:] else text
+                    snippet = snippet or (text.strip()[:240] + ("..." if len(text.strip()) > 240 else ""))
+            results.append({
+                "path": path,
+                "title": meta.get(path, (Path(path).stem, None))[0],
+                "snippet": snippet.replace("\n", " ").strip(),
+                "wikilink": path[:-3] if path.endswith(".md") else path,
+                "section": heading,
+                "line": line_no,
+                "strategy": strategy,
+            })
+        top_strategy = results[0]["strategy"] if results else None
+        log.debug("search '%s' top strategy=%s", query, top_strategy)
+        return top_strategy, results
     finally:
         conn.close()
 
@@ -1711,7 +2206,7 @@ def graph_add_entity(entity: Optional[Dict[str, Any]] = None,
 # ----------------------------------------------------------------------
 
 def status() -> Dict[str, Any]:
-    stats = sync_index()
+    stats = sync_index(force=True)
     try:
         graph = graph_load()
         entity_count = len(graph.get("entities", []))

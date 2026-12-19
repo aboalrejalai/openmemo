@@ -49,6 +49,20 @@ def next_id(conn, table: str) -> int:
     return int(current) + 1
 
 
+def index_keys(conn, oid: int, keys: List[str]) -> None:
+    """Make an observation findable by its search keys (and their folded Arabic forms)."""
+    conn.execute("DELETE FROM observation_keys WHERE rowid = ?", (oid,))
+    if not keys:
+        return
+    text = " · ".join(keys)
+    try:
+        from .search import _core
+        norm = _core().arabic_folds(text)
+    except Exception:
+        norm = ""
+    conn.execute("INSERT INTO observation_keys(rowid, keys, norm) VALUES (?, ?, ?)", (oid, text, norm))
+
+
 def _index(conn, kind: str, ref: int, body: str) -> None:
     if state.has_trigram(conn):
         conn.execute("INSERT INTO memory_trigram(kind, ref, body) VALUES (?, ?, ?)", (kind, ref, body))
@@ -61,8 +75,21 @@ def save_observations(conn, session, prompt_number: int, observations: List[Obse
     if not observations:
         return []
     with state.transaction(conn):
-        return _save_observations(conn, session, prompt_number, observations, tokens=tokens, model=model,
-                                  agent_id=agent_id, agent_type=agent_type, created_at=created_at)
+        ids = _save_observations(conn, session, prompt_number, observations, tokens=tokens, model=model,
+                                 agent_id=agent_id, agent_type=agent_type, created_at=created_at)
+    _kick_embedder()
+    return ids
+
+
+def _kick_embedder() -> None:
+    """New memories: let the optional embedder index them in the background."""
+    try:
+        from .search import _core
+        _core()                      # puts scripts/ on sys.path
+        import memo_embed
+        memo_embed.kick()
+    except Exception:                # embeddings are optional; saving never depends on them
+        pass
 
 
 def _save_observations(conn, session, prompt_number, observations, *, tokens, model, agent_id, agent_type,
@@ -80,18 +107,20 @@ def _save_observations(conn, session, prompt_number, observations, *, tokens, mo
         oid = next_id(conn, "observations")
         cur = conn.execute(
             """INSERT INTO observations (id, content_session_id, project, prompt_number, type, title, subtitle,
-                   facts, narrative, concepts, files_read, files_modified, content_hash, discovery_tokens,
-                   generated_by_model, agent_id, agent_type, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   facts, narrative, concepts, search_keys, files_read, files_modified, content_hash,
+                   discovery_tokens, generated_by_model, agent_id, agent_type, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (oid, session["content_session_id"], session["project"], prompt_number, obs.type, obs.title,
              obs.subtitle, state.dumps(obs.facts), obs.narrative, state.dumps(obs.concepts),
-             state.dumps(obs.files_read), state.dumps(obs.files_modified), digest, share, model,
+             state.dumps(obs.keys), state.dumps(obs.files_read), state.dumps(obs.files_modified), digest, share, model,
              agent_id, agent_type, created_at or state.now_ms()))
         new_ids.append(oid)
         conn.execute("INSERT INTO observations_fts(rowid, title, subtitle, narrative, facts, concepts) "
                      "VALUES (?, ?, ?, ?, ?, ?)",
                      (oid, obs.title, obs.subtitle, obs.narrative, " ".join(obs.facts), " ".join(obs.concepts)))
-        _index(conn, "observation", oid, " ".join([obs.title, obs.subtitle, obs.narrative, *obs.facts]))
+        index_keys(conn, oid, obs.keys)
+        _index(conn, "observation", oid,
+               " ".join([obs.title, obs.subtitle, obs.narrative, *obs.facts, *obs.keys]))
         conn.executemany("INSERT OR IGNORE INTO observation_files(observation_id, path, kind) VALUES (?, ?, ?)",
                          [(oid, p, "read") for p in obs.files_read] +
                          [(oid, p, "modified") for p in obs.files_modified])

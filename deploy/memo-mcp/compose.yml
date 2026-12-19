@@ -8,6 +8,10 @@ services:
     image: memo-mcp
     platform: linux/amd64
     hostname: memo-vps
+    # PID 1 is mcp-auth-proxy, which never reaps. Background git processes
+    # (gc --auto, fetch helpers) were left as zombies until the cgroup pid
+    # limit was hit and every git call failed with "Cannot fork".
+    init: true
     ports:
       - "127.0.0.1:8765:8080"
     volumes:

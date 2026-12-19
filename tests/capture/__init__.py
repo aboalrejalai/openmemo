@@ -21,6 +21,7 @@ import json as _json
 }) + "\n", encoding="utf-8")
 os.environ["MEMO_SYNC_INTERVAL_MINUTES"] = "0"
 os.environ["MEMO_AUTO_REINDEX"] = "0"   # tests opt in where they check it
+os.environ["MEMO_EMBED_ENABLED"] = "0"  # never start the model server from a test
 TEST_VAULT = Path(tempfile.mkdtemp(prefix="memo-vault-test-")).resolve()
 (TEST_VAULT / "projects").mkdir()
 (TEST_VAULT / ".gitignore").write_text(".cache/\n")

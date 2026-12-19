@@ -63,27 +63,65 @@ Thirteen tools. All declare `annotations` and an `outputSchema`, and return
 ### Read (`readOnlyHint: true`)
 
 #### `memo_search`
-Full-text search over the whole vault. Multi-word queries run through a
-**fallback ladder**, stopping at the first strategy that matches; the winning
-strategy is reported so you can judge match quality.
+Search over the vault and the recorded session memory. Every strategy below
+runs, and their rankings are fused by reciprocal rank (constant 10). The fused
+score is then scaled so curated notes outrank session notes and archives
+(`sessions/` 0.7, `bookmarks/` and `repo-library/` 0.85) and recently dated
+notes get up to 15% more. The reported `strategy` is the one that found the
+top result.
+
+The index holds one row per section (`#`, `##`, `###`), so each vault result
+carries the `section` heading and `line` that matched. One result per note.
 
 Optional filters: `type`, `status`, `tag` (exact frontmatter / tag match).
 
-Historical meta under `docs/_open-questions.md` and `docs/_prompt-fill-gaps.md`
-is **not FTS-indexed** (readable via `memo_get_dossier` only).
+`queries`: up to 4 other phrasings of the same question, each searched and
+fused with `query`. Notes are written in English, so for an Arabic question
+pass an English version and the words the note itself would use.
 
-| Order | Strategy | Behaviour |
-| :-- | :--- | :--- |
-| 0 | `phrase` | Query wrapped in `"…"` → exact phrase, nothing else tried |
-| 1 | `phrase` | All terms adjacent |
-| 2 | `all-terms` | Every term present (AND) |
-| 3 | `any-term` | Any term present (OR) |
-| 4 | `prefix` | Term prefixes (`salla*`) |
-| 5 | `substring` | Trigram index — matches inside words, needed for Arabic morphology (`المكتبة` ↔ `مكتبة`) |
+Not indexed (still readable with `memo_get_dossier`): `docs/_open-questions.md`,
+`docs/_prompt-fill-gaps.md`, and `sessions/**/pasted_content-*.md` (raw pasted text).
+
+| Strategy | Weight | Behaviour |
+| :--- | :-- | :--- |
+| `phrase` | 1.0 | All terms adjacent. A query wrapped in `"…"` runs this alone |
+| `all-terms` | 1.0 | Every meaningful term present (AND); stop words are dropped |
+| `any-term` / `exact` | 0.7 / 1.0 | Any term present (OR); `exact` for a one-word query |
+| `prefix` | 0.4 | Term prefixes (`salla*`) |
+| `substring` | 0.5 | Trigram index: matches inside words (`المكتبة` ↔ `مكتبة`) |
+| `graph-alias` | 0.5 | Terms plus the names and aliases of graph entities the query names |
+| `graph-file` | 1.5 | The dossier file of each graph entity the query names |
+| `semantic` | 2.0 | Nearest by meaning, when the embedder is on (see below) |
+
+Arabic is folded at index and query time: أ/إ/آ → ا, ة → ه, ى → ي, ؤ → و, ئ → ي,
+no diacritics, and the article (`ال`, `وال`, `بال`, `لل`…) is optional.
+
+Session memory is ranked the same way from its own lists: BM25 over
+observations and summaries, the observer's search keys (5-8 phrases per
+observation, about half in Arabic), trigram substrings, graph names and the
+semantic list.
 
 ```json
-{"name": "memo_search", "arguments": {"query": "Salla Supabase", "limit": 5, "type": "project"}}
+{"name": "memo_search", "arguments": {"query": "اشتراك كلود متى يتجدد",
+  "queries": ["claude subscription renewal date"], "limit": 5}}
 ```
+
+**Search by meaning (optional, `scripts/memo_embed.py`).** A local embedding
+model (Granite 107M multilingual, 121 MB GGUF at `~/.cache/memo/models/`) run by
+`llama-server` on localhost. It is on when `embed_enabled` is true in
+`.memo/settings.json` (or `MEMO_EMBED_ENABLED=1`) and both the binary and the
+model file exist; otherwise search is keyword-only, which is the case on the
+VPS. The server starts on demand and stops after `embed_idle_sec` (60) unused;
+it uses about 350 MB while up. A search waits at most 1.2 s for it and falls
+back to keywords. Vectors live in `.cache/vectors.db` (1 bit + 1 byte per
+dimension) and are refreshed in the background after notes change or
+observations are saved. `python3 scripts/memo_embed.py status | index | stop`.
+
+**Measuring.** `python3 scripts/search_eval.py` runs your own question set in
+`docs/search-eval.json` and prints hit@1, hit@5, MRR and latency. The file is
+`{"cases": [{"q": "a question", "expect": ["folder/note.md"], "kind": "en"}]}`;
+a case passes when one of `expect` is in the top results. Run it before and
+after any change to ranking.
 
 #### `memo_query_props`
 Inventory notes by frontmatter **without a text query**. Use when the agent

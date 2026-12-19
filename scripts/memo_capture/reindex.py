@@ -84,13 +84,13 @@ def insert_observation(conn, sid: str, project: str, rel: str, o: dict, keep_id:
         oid = store.next_id(conn, "observations")
     cur = conn.execute(
         """INSERT OR REPLACE INTO observations (id, content_session_id, project, prompt_number, type, title,
-               subtitle, facts, narrative, concepts, files_read, files_modified, content_hash,
-               occurrence_count, discovery_tokens, generated_by_model, agent_id, agent_type,
-               markdown_path, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               subtitle, facts, narrative, concepts, search_keys, files_read, files_modified,
+               content_hash, occurrence_count, discovery_tokens, generated_by_model, agent_id,
+               agent_type, markdown_path, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (oid, sid, project, o.get("prompt"), o["type"], o["title"], o.get("subtitle"),
          state.dumps(o.get("facts")), o.get("narrative"), state.dumps(o.get("concepts")),
-         state.dumps(o.get("files_read")), state.dumps(o.get("files_modified")), o["hash"],
+         state.dumps(o.get("keys")), state.dumps(o.get("files_read")), state.dumps(o.get("files_modified")), o["hash"],
          o.get("count") or 1, o.get("tokens") or 0, o.get("model"), o.get("agent_id"),
          o.get("agent_type"), rel, o["at"]))
     conn.execute("INSERT INTO observations_fts(rowid, title, subtitle, narrative, facts, concepts) "
@@ -100,7 +100,8 @@ def insert_observation(conn, sid: str, project: str, rel: str, o: dict, keep_id:
     if state.has_trigram(conn):
         conn.execute("INSERT INTO memory_trigram(kind, ref, body) VALUES ('observation', ?, ?)",
                      (oid, " ".join([o["title"], o.get("subtitle") or "", o.get("narrative") or "",
-                                     *(o.get("facts") or [])])))
+                                     *(o.get("facts") or []), *(o.get("keys") or [])])))
+    store.index_keys(conn, oid, o.get("keys") or [])
     conn.executemany("INSERT OR IGNORE INTO observation_files(observation_id, path, kind) VALUES (?, ?, ?)",
                      [(oid, f, "read") for f in o.get("files_read") or []] +
                      [(oid, f, "modified") for f in o.get("files_modified") or []])
@@ -332,6 +333,7 @@ def _rebuild(conn, vault: Path) -> Dict[str, Any]:
         conn.execute(f"DELETE FROM {table}")
     conn.execute("INSERT INTO observations_fts(observations_fts) VALUES ('delete-all')")
     conn.execute("INSERT INTO summaries_fts(summaries_fts) VALUES ('delete-all')")
+    conn.execute("DELETE FROM observation_keys")
     if state.has_trigram(conn):
         conn.execute("DELETE FROM memory_trigram")
     counts: Dict[str, Any] = {"notes": 0, "sessions": 0, "observations": 0, "summaries": 0,

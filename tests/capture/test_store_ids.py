@@ -132,6 +132,15 @@ class ManualIdTest(unittest.TestCase):
             r = manual.save("t", "body", project="demo-mac", conn=conn, source="claude")
         self.assertRegex(r["session"], r"^manual-demo-mac-\d{8}$")
 
+    def test_note_filename_carries_machine_name(self):
+        # Two machines saving on the same day must not write the same path.
+        w = writer_mod()
+        session = {"project": "demo", "started_at": 1797484649572, "content_session_id": "manual-demo-20261217"}
+        _write_machine(self.home, name="vps", id_base=1_000_000_000, owns_unstamped=False)
+        self.assertTrue(w.session_rel_path(session, "Saved memories").endswith("/Saved-memories-vps.md"))
+        _write_machine(self.home, name="mac", id_base=0, owns_unstamped=True)
+        self.assertTrue(w.session_rel_path(session, "Saved memories").endswith("/Saved-memories.md"))
+
     def test_long_project_keeps_machine_suffix(self):
         _write_machine(self.home, name="vps", id_base=1_000_000_000, owns_unstamped=False)
         conn = state.connect()

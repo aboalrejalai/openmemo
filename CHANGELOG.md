@@ -6,6 +6,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2027-01-01
+
+### Fixed
+- **Memories keep the day of their work.** An observation or summary was stamped with the moment the observer answered. After an observer outage (an expired subscription, for example) the whole backlog landed on the day it was finally read. Both now take the time of the events they describe.
+- **No stuck queue rows.** An unexpected error while a session was processed left its rows in `processing`, with nobody working on them until the worker was restarted. They now go back to the queue with the error recorded and are retried.
+- The idle sweep and the asking thread could close the same observer at once, which raised `'NoneType' object has no attribute 'stdout'`. Closing is now safe from both.
+- When the machine that owns a session corrects a memory's date, other machines follow it on the next sync. Before, they kept the old date.
+
 ## [0.2.0] - 2026-12-19
 
 Search was rebuilt. On a private 40-question set over a vault of about 830 notes, the right note came first 40% of the time before and 77.5% after (keyword search only), and a `memo_search` call takes about a third of the time.
@@ -84,6 +92,8 @@ First public release.
 - Python 3.9 is the minimum supported version (macOS ships with it).
 - Personal names and private data were removed from docs, templates, tests and tool descriptions.
 
-[Unreleased]: https://github.com/aboalrejalai/openmemo/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/aboalrejalai/openmemo/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/aboalrejalai/openmemo/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/aboalrejalai/openmemo/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/aboalrejalai/openmemo/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/aboalrejalai/openmemo/releases/tag/v0.1.0

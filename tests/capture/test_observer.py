@@ -139,6 +139,47 @@ class ObserverUnitTest(unittest.TestCase):
                                    "WHERE content_session_id = 'obs-3' GROUP BY status").fetchall()
         self.assertEqual([tuple(r) for r in counts], [("pending", 3)])
 
+    def test_memories_carry_the_time_of_the_work(self):
+        """After an outage the queue is read days later; the dates must not move."""
+        self.seed("obs-late")
+        day = 86_400_000
+        worked = state.now_ms() - 10 * day
+        self.conn.execute("UPDATE pending_messages SET created_at = ? WHERE content_session_id = 'obs-late'", (worked,))
+        self.assertEqual(processor.process_session("obs-late", self.conn), 3)
+        for table in ("observations", "session_summaries"):
+            times = {r[0] for r in self.conn.execute(
+                f"SELECT created_at FROM {table} WHERE content_session_id = 'obs-late'")}
+            self.assertEqual(times, {worked}, table)
+
+    def test_unexpected_error_puts_items_back(self):
+        self.seed("obs-crash")
+        with mock.patch.object(processor, "_ask", side_effect=AttributeError("gone")):
+            with self.assertRaises(AttributeError):
+                processor.process_session("obs-crash", self.conn)
+        rows = self.conn.execute("SELECT status, attempts, last_error FROM pending_messages "
+                                 "WHERE content_session_id = 'obs-crash'").fetchall()
+        self.assertEqual({tuple(r) for r in rows}, {("pending", 1, "AttributeError: gone")})
+        self.assertEqual(len(rows), 3)
+
+    def test_closing_twice_at_once_is_safe(self):
+        """The idle sweep can close an observer while its own thread is closing it."""
+        obs = observer.Observer()
+        second = []
+
+        class Proc:
+            pid, stdin, stdout, stderr = 1, None, None, None
+
+            def wait(self, _timeout):
+                second.append(obs.close())     # the other thread arrives mid-close
+
+            def kill(self):
+                raise AssertionError("not needed")
+
+        obs.proc = Proc()
+        obs.close()
+        self.assertEqual(second, [None])
+        self.assertIsNone(obs.proc)
+
     def test_repeated_observation_is_deduped(self):
         from memo_capture import store
         from memo_capture.parser import Observation

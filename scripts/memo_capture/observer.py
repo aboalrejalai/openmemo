@@ -145,22 +145,27 @@ class Observer:
         return self.proc is not None and self.proc.poll() is None
 
     def close(self) -> None:
-        if self.proc is None:
+        # Take the process first: the idle sweep and the asking thread can both
+        # close one observer, and the second must find nothing left to do.
+        proc, self.proc = self.proc, None
+        if proc is None:
             return
         try:
-            if self.proc.stdin:
-                self.proc.stdin.close()
-            self.proc.wait(10)
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(10)
         except Exception:
-            self.proc.kill()
-            self.proc.wait(5)
-        for stream in (self.proc.stdout, self.proc.stderr):
+            proc.kill()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                log_line("observer", f"observer process {proc.pid} did not exit after kill")
+        for stream in (proc.stdout, proc.stderr):
             try:
                 if stream:
                     stream.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
-        self.proc = None
 
     # ----------------------------------------------------------------- talk
     def ask(self, text: str, timeout: Optional[float] = None) -> Answer:
@@ -285,8 +290,9 @@ class Observer:
 
     def _timeout_kill(self) -> None:
         log_line("observer", "observer reply timed out; killing the process")
-        if self.proc:
-            self.proc.kill()
+        proc = self.proc
+        if proc:
+            proc.kill()
 
     def _stderr_tail(self) -> str:
         return " | ".join(self._stderr[-5:])[:800]

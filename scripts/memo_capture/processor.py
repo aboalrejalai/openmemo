@@ -143,6 +143,12 @@ def process_session(content_session_id: str, conn=None) -> int:
                 remaining = [r["id"] for g in groups[i:] for r in g]
                 state.retry_later(conn, remaining, str(exc))
                 return done
+            except Exception as exc:
+                # Anything unexpected: back to the queue, or the rows stay
+                # 'processing' with nobody working on them until a restart.
+                remaining = [r["id"] for g in groups[i:] for r in g]
+                state.retry_later(conn, remaining, f"{type(exc).__name__}: {exc}")
+                raise
             state.finish(conn, [r["id"] for r in group])
             done += len(group)
 
@@ -152,6 +158,9 @@ def _run_group(conn, session, kind: str, number: int, group, vault) -> None:
     project = session["project"]
     language = settings.get("observer_language")
     request = _prompt_text(conn, sid, number)
+    # A memory carries the time of its work, not of the observer's reply: after
+    # an outage the queue is read days later.
+    worked_at = max(int(r["created_at"]) for r in group)
     if kind == "observation":
         events = [r for r in group if r["message_type"] == "observation"]
         closing = next((r for r in group if r["message_type"] == "summarize"), None)
@@ -168,13 +177,14 @@ def _run_group(conn, session, kind: str, number: int, group, vault) -> None:
         first = payloads[0]
         ids = store.save_observations(conn, session, number, reply.observations, tokens=answer.tokens,
                                       model=answer.model, agent_id=first.get("agent_id"),
-                                      agent_type=first.get("agent_type"))
+                                      agent_type=first.get("agent_type"), created_at=worked_at)
         if ids and vault:
             vault.observations_saved(conn, session, ids)
         if closing and reply.summary:
             # The call's tokens are already on its observations; count them once.
             summary_id = store.save_summary(conn, session, number, reply.summary,
-                                            tokens=0 if ids else answer.tokens, model=answer.model)
+                                            tokens=0 if ids else answer.tokens, model=answer.model,
+                                            created_at=worked_at)
             if vault:
                 vault.summary_saved(conn, session, summary_id)
         elif closing:
@@ -196,10 +206,11 @@ def _run_group(conn, session, kind: str, number: int, group, vault) -> None:
                                                    observations=observed, language=language))
         reply = parser.parse(answer.text, prompts.valid_types(), prompts.valid_concepts())
         if reply.observations:  # the model sometimes adds them here too
-            store.save_observations(conn, session, number, reply.observations, tokens=0, model=answer.model)
+            store.save_observations(conn, session, number, reply.observations, tokens=0, model=answer.model,
+                                    created_at=worked_at)
         if reply.summary:
             summary_id = store.save_summary(conn, session, number, reply.summary, tokens=answer.tokens,
-                                            model=answer.model)
+                                            model=answer.model, created_at=worked_at)
             if vault:
                 vault.summary_saved(conn, session, summary_id)
     else:

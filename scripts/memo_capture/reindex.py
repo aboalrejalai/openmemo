@@ -227,7 +227,11 @@ def adopt_data(conn, data: dict, rel: str) -> AdoptResult:
     for o in observations:
         h = o.get("hash") or o.get("content_hash")
         if h and h in have_hash:
-            continue  # same content already present
+            if not own and o.get("at"):
+                # Same content: the owning machine's time for it wins.
+                conn.execute("UPDATE observations SET created_at = ? WHERE id = ? AND content_session_id = ? "
+                             "AND created_at <> ?", (o["at"], have_hash[h], sid, o["at"]))
+            continue
         oid = o.get("id")
         taken = conn.execute("SELECT id, content_hash FROM observations WHERE id = ?", (oid,)).fetchone()
         if taken is None:
@@ -265,7 +269,8 @@ def adopt_data(conn, data: dict, rel: str) -> AdoptResult:
                 continue
             insert_summary(conn, sid, project, m, keep_id=not bool(taken))
             result.added += 1
-        elif at > (existing_sum["created_at"] or 0):
+        elif at > (existing_sum["created_at"] or 0) or (
+                not own and at and at != existing_sum["created_at"]):
             # Replace with sidecar's row under sidecar's id
             conn.execute("DELETE FROM summaries_fts WHERE rowid = ?", (existing_sum["id"],))
             conn.execute("DELETE FROM session_summaries WHERE id = ?", (existing_sum["id"],))
